@@ -8,8 +8,15 @@
  * FAREWELL_USE_SNARKJS=1 falls back to snarkjs's pure-JS prover.
  *
  * Called by farewell_claimer.py via FAREWELL_PROVER_CMD. Reads:
- *   - First line of stdin: JSON {"recipient", "contentHash", "publicSignals"}
+ *   - First line of stdin: JSON {"recipient", "senderAddress", "deliveryCommitment"}
  *   - Remaining stdin: raw .eml content
+ *
+ * The email body must end with the delivery package line
+ *   Farewell-Package: v1:<sender>:<index>:<s>:<keccak256(C)>:<enc>:<kdf>
+ * (174 bytes, lowercase hex). The circuit (v3) proves that this line is in
+ * the DKIM-signed body and outputs deliveryCommitment = Poseidon6(PackBytes(line)).
+ * The DKIM-signed To: header must be exactly the recipient address (the
+ * circuit binds recipientHash to the To: field value).
  *
  * Outputs JSON to stdout: {pA, pB, pC, publicSignals}
  *
@@ -29,6 +36,31 @@ import * as snarkjs from "snarkjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = join(__dirname, "artifacts", "farewell_delivery.wasm");
 const ZKEY_PATH = join(__dirname, "artifacts", "farewell_delivery_final.zkey");
+
+const PACKAGE_SELECTOR = "Farewell-Package: ";
+const PACKAGE_LENGTH = 174;
+const PACKAGE_RE =
+  /Farewell-Package: v1:[0-9a-f]{40}:[0-9a-f]{8}:[0-9a-f]{32}:[0-9a-f]{64}:[0-9a-f]{2}:[0-9a-f]{2}/;
+
+// deliveryCommitment = PoseidonModular(PackBytes(line)): 174 bytes packed
+// little-endian into six 31-byte field elements, hashed with Poseidon(6).
+async function deliveryCommitmentOf(line) {
+  const bytes = Buffer.from(line, "latin1");
+  if (bytes.length !== PACKAGE_LENGTH) throw new Error(`package line must be ${PACKAGE_LENGTH} bytes`);
+  const chunks = [];
+  for (let i = 0; i < Math.ceil(PACKAGE_LENGTH / 31); i++) {
+    let acc = 0n;
+    for (let j = 0; j < 31; j++) {
+      const idx = i * 31 + j;
+      if (idx < bytes.length) acc += BigInt(bytes[idx]) << BigInt(8 * j);
+    }
+    chunks.push(acc);
+  }
+  // circomlibjs is a dependency of @zk-email/helpers.
+  const { buildPoseidon } = await import("circomlibjs");
+  const poseidon = await buildPoseidon();
+  return poseidon.F.toObject(poseidon(chunks));
+}
 
 async function readStdin() {
   return new Promise((resolve) => {
@@ -59,9 +91,9 @@ async function main() {
     fatal("first line is not valid JSON");
   }
 
-  const { recipient, contentHash, senderAddress } = meta;
-  if (!recipient || !contentHash || !senderAddress) {
-    fatal("JSON header must contain 'recipient', 'contentHash', and 'senderAddress'");
+  const { recipient, deliveryCommitment, senderAddress } = meta;
+  if (!recipient || !deliveryCommitment || !senderAddress) {
+    fatal("JSON header must contain 'recipient', 'deliveryCommitment', and 'senderAddress'");
   }
 
   // Dynamically import @zk-email/helpers (ESM)
@@ -83,11 +115,15 @@ async function main() {
         maxHeadersLength: 1024,
         maxBodyLength: 1024,
         ignoreBodyHashCheck: false,
+        // Everything before the package line (prose, the ciphertext C) is
+        // absorbed into the precomputed SHA-256 state; only the tail from the
+        // 64-byte block containing the line enters the circuit.
+        shaPrecomputeSelector: PACKAGE_SELECTOR,
         // Providers quoted-printable-encode the body and soft-wrap at 76 cols,
-        // splitting the 81-char "Farewell-Hash: 0x"+64hex marker. The circuit
+        // splitting the 174-char package line. The circuit
         // (removeSoftLineBreaks=1) verifies the DKIM body hash over the raw body
-        // but strips soft breaks before marker extraction, so we must supply the
-        // decoded body and extract the marker offset from it.
+        // but strips soft breaks before extraction, so we must supply the
+        // decoded body and compute the package offset from it.
         removeSoftLineBreaks: true,
       },
     );
@@ -95,34 +131,57 @@ async function main() {
     fatal(`email verification failed: ${e.message}`);
   }
 
-  // Find recipient email in the header to get its position
+  // Locate the recipient as the full value of the DKIM-signed To: header.
+  // The circuit requires the canonical (relaxed) header line to be exactly
+  // "to:<recipient>", preceded by CRLF or at header offset 0, and followed by
+  // CRLF. A match anywhere else (Subject:, Reply-To:, a multi-address To:)
+  // does not verify, so we refuse early instead of proving for minutes.
   const normalizedRecipient = recipient.toLowerCase().trim();
   const headerStr = Buffer.from(
     circuitInputs.emailHeader.map(Number),
-  ).toString("ascii");
+  ).toString("latin1");
+  const headerLower = headerStr.toLowerCase();
 
-  const recipientStart = headerStr.toLowerCase().indexOf(normalizedRecipient);
+  let recipientStart = -1;
+  if (headerLower.startsWith(`to:${normalizedRecipient}\r\n`)) {
+    recipientStart = 3;
+  } else {
+    const at = headerLower.indexOf(`\r\nto:${normalizedRecipient}\r\n`);
+    if (at !== -1) recipientStart = at + 5;
+  }
   if (recipientStart === -1) {
     fatal(
-      `recipient "${normalizedRecipient}" not found in email header. ` +
-        `The To: header must contain this exact email address.`,
+      `the DKIM-signed To: header is not exactly "${normalizedRecipient}". ` +
+        `Send the email with the bare recipient address as the only To: value ` +
+        `(no display name, no other To: recipients).`,
     );
   }
+  if (headerStr.slice(recipientStart, recipientStart + normalizedRecipient.length) !== normalizedRecipient) {
+    fatal(`the To: header spells the recipient with different letter case; the circuit hashes it byte-exactly`);
+  }
 
-  // Content hash as a field element (strip 0x, parse as BigInt)
-  const contentHashBigInt = BigInt(contentHash);
-
-  // Locate the "Farewell-Hash: 0x" marker in the DECODED body (soft line breaks
-  // removed). The circuit reads markerLen+64 contiguous bytes from this offset.
+  // Locate the package line in the DECODED body (soft line breaks removed).
+  // The circuit reads PACKAGE_LENGTH contiguous bytes from this offset.
   if (!circuitInputs.decodedEmailBodyIn) {
     fatal("decodedEmailBodyIn missing — @zk-email/helpers must support removeSoftLineBreaks");
   }
   const decodedBody = Buffer.from(
     circuitInputs.decodedEmailBodyIn.map(Number),
   ).toString("latin1");
-  const markerStart = decodedBody.indexOf("Farewell-Hash: 0x");
-  if (markerStart === -1) {
-    fatal("'Farewell-Hash: 0x' marker not found in the decoded email body");
+  const match = decodedBody.match(PACKAGE_RE);
+  if (!match) {
+    fatal("'Farewell-Package: v1:' line not found in the decoded email body (must be lowercase hex, 174 bytes)");
+  }
+  const packageStart = match.index;
+
+  // Refuse to spend minutes proving a body whose package does not match the
+  // on-chain commitment (wrong s, wrong message, edited line).
+  const cm = await deliveryCommitmentOf(match[0]);
+  if (cm !== BigInt(deliveryCommitment)) {
+    fatal(
+      `delivery package in the email hashes to 0x${cm.toString(16).padStart(64, "0")}, ` +
+        `expected ${deliveryCommitment}`,
+    );
   }
 
   // Build complete circuit input
@@ -130,8 +189,7 @@ async function main() {
     ...circuitInputs,
     recipientEmailStart: recipientStart.toString(),
     recipientEmailLength: normalizedRecipient.length.toString(),
-    contentHashIn: contentHashBigInt.toString(),
-    contentHashMarkerStart: markerStart.toString(),
+    packageStart: packageStart.toString(),
     senderAddress: BigInt(senderAddress).toString(),
   };
 

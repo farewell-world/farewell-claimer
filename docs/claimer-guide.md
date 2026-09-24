@@ -63,8 +63,12 @@ After claiming, click **Download Claim Package** to get a JSON file. This file c
   "skShare": "0x...",
   "encryptedPayload": "0x...",
   "contentHash": "0x...",
+  "deliveryPackage": "Farewell-Package: v1:...",
+  "deliveryCommitment": "0x...",
+  "cryptoScheme": "AES-128-GCM",
   "subject": "Farewell Message Delivery",
   "owner": "0x...",
+  "messageIndex": 0,
   "senderName": "Alice"
 }
 ```
@@ -103,7 +107,7 @@ The tool will:
 3. Decrypt the message using `sk = skShare XOR s'`
 4. Ask you to select an email provider (Gmail OAuth recommended)
 5. Show a summary of the decrypted message
-6. Send the email with the `Farewell-Hash` embedded
+6. Send the email with the ciphertext and the `Farewell-Package` line (the last line of the body)
 7. Save the sent email as `.eml` and generate a proof structure
 
 ### Output Files
@@ -138,7 +142,7 @@ If you don't have an export file, you can run the claimer in interactive mode:
 python farewell_claimer.py
 ```
 
-You'll be prompted to manually enter recipients, content hash, and message content.
+You'll be prompted to enter recipients, the delivery package fields (owner, message index, `s`, ciphertext, crypto scheme), the delivery commitment, and a short note.
 
 ## Email Provider Options
 
@@ -179,14 +183,14 @@ You'll be prompted to manually enter recipients, content hash, and message conte
 - **Never commit** `credentials.json` or `token.json` to git
 - **Keep `.eml` files secure** — they contain the full email content
 - The `skShare` and `s'` together can decrypt the message — treat both as sensitive
-- The `Farewell-Hash` in the email is used for proof verification, not for security
+- The `Farewell-Package` line contains the key share `s`; the email itself is what delivers `s` to the recipient, and the proof shows that it was sent
 
 ## How ZK-Email Proofs Work
 
 The proof system verifies:
 1. The email was signed with a valid DKIM signature (from a trusted provider like Gmail)
 2. The recipient (TO field) matches the committed hash stored on-chain
-3. The email body contains the correct `Farewell-Hash`
+3. The email body contains the message's delivery package, whose Poseidon hash equals the on-chain delivery commitment
 
 This proves the claimer actually sent the email without revealing the email content to anyone but the recipient and the verifier.
 

@@ -10,6 +10,7 @@ import smtplib
 
 import farewell_claimer
 from farewell_claimer import (
+    build_delivery_package,
     create_farewell_email,
     send_email,
     save_eml,
@@ -18,18 +19,51 @@ from farewell_claimer import (
 )
 
 
+OWNER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+PKG = (
+    "Farewell-Package: v1:70997970c51812dc3a010c7d01b50e0d17dc79c8:00000003:"
+    "0123456789abcdef0011223344556677:"
+    "d4fd4e189132273036449fc9e11198c739161b4c0116a9a2dccdfa1c492006f1:01:01"
+)
+
+
+class TestDeliveryPackage:
+    """The package line must match the site/circuit definition byte for byte."""
+
+    def test_matches_site_and_circuit_vector(self):
+        line = build_delivery_package(
+            OWNER, 3, "0x0123456789abcdef0011223344556677", "0xdeadbeef", "AES-128-GCM;SHAKE128"
+        )
+        assert line == PKG
+        assert len(line) == 174
+
+    def test_decimal_share_and_default_scheme(self):
+        line = build_delivery_package(OWNER, 0, "42", "0xdeadbeef", "")
+        assert ":00000000:0000000000000000000000000000002a:" in line
+        assert line.endswith(":01:00")
+
+    def test_rejects_bad_inputs(self):
+        with pytest.raises(ValueError):
+            build_delivery_package(OWNER, 0, str(1 << 128), "0xdeadbeef")
+        with pytest.raises(ValueError):
+            build_delivery_package("0x1234", 0, "1", "0xdeadbeef")
+        with pytest.raises(ValueError):
+            build_delivery_package(OWNER, 0, "1", "0xdeadbeef", "CHACHA20")
+
+
 class TestCreateFarewellEmail:
     """Tests for email creation."""
 
     def test_create_email_returns_mime_multipart(self):
-        """Test that create_farewell_email returns MIMEMultipart."""
+        """With an attachment the email is multipart/mixed."""
         email = create_farewell_email(
             sender_email="sender@test.com",
             sender_name="Test Sender",
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test message body",
-            content_hash="0x1234567890abcdef"
+            delivery_package=PKG,
+            attachment_json="{}",
         )
         assert isinstance(email, MIMEMultipart)
 
@@ -41,7 +75,7 @@ class TestCreateFarewellEmail:
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test message body",
-            content_hash="0x1234567890abcdef"
+            delivery_package=PKG
         )
         assert email['From'] == "Test Sender <sender@test.com>"
         assert email['To'] == "recipient@test.com"
@@ -49,28 +83,26 @@ class TestCreateFarewellEmail:
         assert email['Date'] is not None
         assert email['Message-ID'] is not None
 
-    def test_create_email_contains_farewell_hash(self):
-        """Test email body contains Farewell-Hash."""
-        import base64
-        content_hash = "0x1234567890abcdef1234567890abcdef"
+    def test_create_email_ends_with_package_line(self):
+        """The text body ends with the package line, verbatim (7bit, no base64)."""
         email = create_farewell_email(
             sender_email="sender@test.com",
             sender_name="Test Sender",
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test message body",
-            content_hash=content_hash
+            delivery_package=PKG,
+            ciphertext_hex="0x" + "ab" * 100,
+            attachment_json='{"type": "farewell-claim-package"}',
         )
-        # Check in the payload of the parts (may be base64 encoded)
-        for part in email.walk():
-            if part.get_content_type() == 'text/plain':
-                payload = part.get_payload(decode=True)
-                if payload:
-                    assert f"Farewell-Hash: {content_hash}" in payload.decode('utf-8')
-                    return
-        # Fallback: check raw string (in case not encoded)
-        raw_email = email.as_string()
-        assert content_hash in raw_email
+        raw = email.as_string()
+        assert PKG in raw  # not base64-encoded
+        # the text part is the last MIME part, and the package is its last line
+        parts = [p for p in email.walk() if p.get_content_type() == "text/plain"]
+        body = parts[-1].get_payload(decode=True).decode("ascii")
+        assert body.rstrip().splitlines()[-1] == PKG
+        assert "Farewell-Ciphertext:" in body
+        assert body.index("Farewell-Ciphertext:") < body.index(PKG)
 
     def test_create_email_contains_message_body(self):
         """Test email contains the message body."""
@@ -81,7 +113,7 @@ class TestCreateFarewellEmail:
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body=message_body,
-            content_hash="0x1234"
+            delivery_package=PKG
         )
         # Check in the payload of the parts (may be base64 encoded)
         for part in email.walk():
@@ -94,21 +126,20 @@ class TestCreateFarewellEmail:
         raw_email = email.as_string()
         assert message_body in raw_email
 
-    def test_create_email_has_multipart_content(self):
-        """Test email has both plain text and HTML parts."""
+    def test_create_email_attachment_precedes_text(self):
+        """The JSON attachment comes first so the package line ends the MIME body."""
         email = create_farewell_email(
             sender_email="sender@test.com",
             sender_name="Test Sender",
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test message body",
-            content_hash="0x1234"
+            delivery_package=PKG,
+            attachment_json="{}",
         )
-        # Should have 2 parts: text/plain and text/html
-        parts = list(email.walk())
-        content_types = [part.get_content_type() for part in parts]
-        assert 'text/plain' in content_types
-        assert 'text/html' in content_types
+        content_types = [part.get_content_type() for part in email.walk()]
+        assert content_types == ["multipart/mixed", "application/json", "text/plain"]
+        assert "text/html" not in content_types
 
     def test_create_email_message_id_uses_sender_domain(self):
         """Test Message-ID uses sender's domain."""
@@ -118,7 +149,7 @@ class TestCreateFarewellEmail:
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test message body",
-            content_hash="0x1234"
+            delivery_package=PKG
         )
         assert "mydomain.com" in email['Message-ID']
 
@@ -138,7 +169,7 @@ class TestSendEmail:
             recipient_email="recipient@test.com",
             subject="Test",
             message_body="Test body",
-            content_hash="0x1234"
+            delivery_package=PKG
         )
 
         success, raw_msg = send_email(smtp_config, email, "recipient@test.com")
@@ -159,7 +190,7 @@ class TestSendEmail:
             recipient_email="recipient@test.com",
             subject="Test",
             message_body="Test body",
-            content_hash="0x1234"
+            delivery_package=PKG
         )
 
         success, raw_msg = send_email(smtp_config_ssl, email, "recipient@test.com")
@@ -180,7 +211,7 @@ class TestSendEmail:
             recipient_email="recipient@test.com",
             subject="Test",
             message_body="Test body",
-            content_hash="0x1234"
+            delivery_package=PKG
         )
 
         success, error_msg = send_email(smtp_config, email, "recipient@test.com")
@@ -200,19 +231,14 @@ class TestSendEmail:
             recipient_email="recipient@test.com",
             subject="Test Subject",
             message_body="Test body",
-            content_hash="0x1234"
+            delivery_package=PKG
         )
 
         success, raw_msg = send_email(smtp_config, email, "recipient@test.com")
 
         assert success is True
         assert "Test Subject" in raw_msg
-        # Content may be base64 encoded, so check for presence of hash in any form
-        # or check for base64 encoded version
-        import base64
-        hash_plain = "Farewell-Hash"
-        hash_b64 = base64.b64encode(hash_plain.encode()).decode()
-        assert hash_plain in raw_msg or hash_b64[:10] in raw_msg or "0x1234" in raw_msg
+        assert PKG in raw_msg
 
 
 class TestSaveEml:
@@ -263,8 +289,10 @@ class TestLoadClaimPackage:
             "skShare": "0xdeadbeef",
             "encryptedPayload": "0xaabbccdd",
             "contentHash": "0x" + "ab" * 32,
+            "deliveryCommitment": "0x" + "cd" * 32,
             "subject": "Farewell from Alice",
-            "owner": "0x1234",
+            "owner": OWNER,
+            "messageIndex": 2,
         }
 
     def test_load_valid_claim_package(self):
@@ -274,9 +302,10 @@ class TestLoadClaimPackage:
 
         assert result is not None
         assert result["recipients"] == ["alice@example.com", "bob@example.com"]
-        assert result["content_hash"] == "0x" + "ab" * 32
+        assert result["delivery_commitment"] == "0x" + "cd" * 32
+        assert result["delivery_package"] == build_delivery_package(OWNER, 2, "0xdeadbeef", "0xaabbccdd")
         assert result["subject"] == "Farewell from Alice"
-        assert result["owner"] == "0x1234"
+        assert result["owner"] == OWNER
         assert "claim_package_json" in result
 
     def test_missing_recipients_returns_none(self):
@@ -286,12 +315,22 @@ class TestLoadClaimPackage:
         result = _load_claim_package(data, "/fake/path.json")
         assert result is None
 
-    def test_missing_content_hash_returns_none(self):
-        """Claim package without 'contentHash' is rejected."""
+    def test_missing_sk_share_returns_none(self):
+        """Claim package without 'skShare' cannot build the package."""
         data = self._valid_claim_data()
-        del data["contentHash"]
-        result = _load_claim_package(data, "/fake/path.json")
-        assert result is None
+        del data["skShare"]
+        assert _load_claim_package(data, "/fake/path.json") is None
+
+    def test_mismatched_delivery_package_returns_none(self):
+        """A deliveryPackage that disagrees with the fields is rejected."""
+        data = self._valid_claim_data()
+        data["deliveryPackage"] = build_delivery_package(OWNER, 2, "0xdeadbeee", "0xaabbccdd")
+        assert _load_claim_package(data, "/fake/path.json") is None
+
+    def test_matching_delivery_package_accepted(self):
+        data = self._valid_claim_data()
+        data["deliveryPackage"] = build_delivery_package(OWNER, 2, "0xdeadbeef", "0xaabbccdd")
+        assert _load_claim_package(data, "/fake/path.json") is not None
 
     def test_sender_name_override(self):
         """senderName appears in the generated instruction message."""
@@ -312,7 +351,7 @@ class TestLoadClaimPackage:
 
         assert result is not None
         assert result["sender_name"] == ""
-        assert "0x1234" in result["message"]
+        assert OWNER in result["message"]
 
     def test_passphrase_mode(self):
         """cryptoScheme with semicolon triggers passphrase instructions."""
@@ -349,14 +388,14 @@ class TestLoadClaimPackage:
             "carol@example.com",
         ]
 
-    def test_content_hash_without_0x_prefix(self):
-        """contentHash without 0x prefix gets it added automatically."""
+    def test_delivery_commitment_without_0x_prefix(self):
+        """deliveryCommitment without 0x prefix gets it added automatically."""
         data = self._valid_claim_data()
-        data["contentHash"] = "ab" * 32  # no 0x prefix
+        data["deliveryCommitment"] = "cd" * 32
         result = _load_claim_package(data, "/fake/path.json")
 
         assert result is not None
-        assert result["content_hash"] == "0x" + "ab" * 32
+        assert result["delivery_commitment"] == "0x" + "cd" * 32
 
     def test_load_message_from_file_claim_package(self, tmp_path):
         """load_message_from_file correctly dispatches to _load_claim_package."""
@@ -368,13 +407,14 @@ class TestLoadClaimPackage:
 
         assert result is not None
         assert result["recipients"] == ["alice@example.com", "bob@example.com"]
-        assert result["content_hash"].startswith("0x")
+        assert result["delivery_package"].startswith("Farewell-Package: v1:")
 
     def test_load_message_from_file_direct_format(self, tmp_path):
         """load_message_from_file handles the direct (pre-decrypted) format."""
         data = {
             "recipients": ["user@example.com"],
-            "contentHash": "0x" + "ff" * 32,
+            "deliveryPackage": PKG,
+            "deliveryCommitment": "0x" + "ff" * 32,
             "message": "Goodbye, friend.",
             "subject": "A Farewell",
         }
@@ -405,7 +445,7 @@ class TestLoadClaimPackage:
         """Direct format without 'message' field returns None."""
         data = {
             "recipients": ["user@example.com"],
-            "contentHash": "0x" + "ff" * 32,
+            "deliveryPackage": PKG,
             # no "message" key
         }
         filepath = tmp_path / "no_msg.json"

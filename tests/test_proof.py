@@ -17,7 +17,7 @@ from farewell_claimer import (
     build_delivery_proof,
     compute_dkim_pubkey_hash,
     extract_dkim_domain_and_selector,
-    find_farewell_hash_marker,
+    find_delivery_package,
     generate_proof_data,
     keccak256_hex,
     save_proof,
@@ -35,7 +35,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234567890abcdef",
+            delivery_commitment="0x1234567890abcdef",
             sender_address=self.SENDER,
         )
         assert isinstance(proof, dict)
@@ -45,7 +45,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234567890abcdef",
+            delivery_commitment="0x1234567890abcdef",
             sender_address=self.SENDER,
         )
 
@@ -59,7 +59,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234",
+            delivery_commitment="0x1234",
             sender_address=self.SENDER,
         )
 
@@ -71,7 +71,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234",
+            delivery_commitment="0x1234",
             sender_address=self.SENDER,
         )
 
@@ -85,7 +85,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234",
+            delivery_commitment="0x1234",
             sender_address=self.SENDER,
         )
 
@@ -94,11 +94,11 @@ class TestGenerateProofData:
 
     def test_generate_proof_public_signals_format(self, sample_eml_content):
         """Test publicSignals has correct format."""
-        content_hash = "0x1234567890abcdef"
+        delivery_commitment = "0x1234567890abcdef"
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash=content_hash,
+            delivery_commitment=delivery_commitment,
             sender_address=self.SENDER,
         )
 
@@ -108,14 +108,14 @@ class TestGenerateProofData:
         # [0] = recipient email hash (placeholder in standalone mode)
         # [1] = DKIM pubkey hash
         # [2] = content hash
-        assert signals[2] == content_hash
+        assert signals[2] == delivery_commitment
 
     def test_generate_proof_recipient_hash_is_hex(self, sample_eml_content):
         """Test recipient hash is a valid hex string (placeholder zero in standalone mode)."""
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234",
+            delivery_commitment="0x1234",
             sender_address=self.SENDER,
         )
 
@@ -129,7 +129,7 @@ class TestGenerateProofData:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="recipient@test.com",
-            content_hash="0x1234",
+            delivery_commitment="0x1234",
             sender_address=self.SENDER,
         )
         assert proof["publicSignals"][0] == "0x" + "00" * 32
@@ -344,16 +344,16 @@ class TestValidateDeliveryProof:
         ok, err = validate_delivery_proof("not a dict")
         assert ok is False
 
-    def test_content_hash_passthrough(self, sample_eml_content):
+    def test_delivery_commitment_passthrough(self, sample_eml_content):
         """Content hash from claim package appears in publicSignals[2]."""
-        content_hash = "0x" + "ff" * 32
-        proof = generate_proof_data(sample_eml_content, "a@b.com", content_hash, "0xabc")
+        delivery_commitment = "0x" + "ff" * 32
+        proof = generate_proof_data(sample_eml_content, "a@b.com", delivery_commitment, "0xabc")
         dp = build_delivery_proof("0x1", 0, [
             {"recipientIndex": 0, "proof": proof, "email": "a@b.com"}
         ])
         ok, _ = validate_delivery_proof(dp)
         assert ok is True
-        assert dp["recipients"][0]["proof"]["publicSignals"][2] == content_hash
+        assert dp["recipients"][0]["proof"]["publicSignals"][2] == delivery_commitment
 
 
 class TestProofIntegration:
@@ -362,10 +362,10 @@ class TestProofIntegration:
     def test_full_proof_workflow(self, sample_eml_content, temp_output_dir):
         """Test complete proof generation workflow."""
         recipient = "recipient@test.com"
-        content_hash = "0x" + "ab" * 32
+        delivery_commitment = "0x" + "ab" * 32
 
         # Generate proof
-        proof = generate_proof_data(sample_eml_content, recipient, content_hash, "0xDEAD")
+        proof = generate_proof_data(sample_eml_content, recipient, delivery_commitment, "0xDEAD")
 
         # Save proof
         filepath = save_proof(proof, "integration_test.json", temp_output_dir)
@@ -374,7 +374,7 @@ class TestProofIntegration:
         with open(filepath, 'r') as f:
             loaded = json.load(f)
 
-        assert loaded["publicSignals"][2] == content_hash
+        assert loaded["publicSignals"][2] == delivery_commitment
         assert loaded["pA"] == proof["pA"]
         assert loaded["pB"] == proof["pB"]
         assert loaded["pC"] == proof["pC"]
@@ -382,12 +382,12 @@ class TestProofIntegration:
     def test_full_delivery_proof_workflow(self, sample_eml_content, temp_output_dir):
         """Test complete delivery proof build → validate → save → reload workflow."""
         recipients = ["alice@test.com", "bob@test.com"]
-        content_hash = "0x" + "cd" * 32
+        delivery_commitment = "0x" + "cd" * 32
 
         # Generate per-recipient proofs
         entries = []
         for i, email in enumerate(recipients):
-            proof = generate_proof_data(sample_eml_content, email, content_hash, "0xDEAD")
+            proof = generate_proof_data(sample_eml_content, email, delivery_commitment, "0xDEAD")
             entries.append({"recipientIndex": i, "proof": proof, "email": email})
 
         # Build envelope
@@ -408,7 +408,7 @@ class TestProofIntegration:
         assert len(loaded["recipients"]) == 2
         for i, r in enumerate(loaded["recipients"]):
             assert r["recipientIndex"] == i
-            assert r["proof"]["publicSignals"][2] == content_hash
+            assert r["proof"]["publicSignals"][2] == delivery_commitment
 
 
 class TestKeccak256Hashing:
@@ -445,7 +445,7 @@ class TestKeccak256Hashing:
         proof = generate_proof_data(
             eml_content=sample_eml_content,
             recipient_email="alice@example.com",
-            content_hash="0xdead",
+            delivery_commitment="0xdead",
             sender_address="0xabc",
         )
         assert proof["publicSignals"][0] == "0x" + "00" * 32
@@ -485,7 +485,7 @@ class TestDkimExtraction:
         proof = generate_proof_data(
             eml_content=gmail_dkim_eml_content,
             recipient_email="alice@example.com",
-            content_hash="0xbeef",
+            delivery_commitment="0xbeef",
             sender_address="0xabc",
         )
         assert proof["publicSignals"][1] == KNOWN_DKIM_PUBKEY_HASHES[("gmail.com", "20230601")]
@@ -587,11 +587,11 @@ class TestExternalProverHook:
             generate_proof_data(sample_eml_content, "a@b.com", "0x1234", "0xabc")
 
 
-class TestFindFarewellHashMarker:
-    """Tests for find_farewell_hash_marker — locating the hash in email body."""
+class TestFindDeliveryPackage:
+    """Tests for find_delivery_package — locating the package line in the email body."""
 
     def test_multipart_email_hash_in_second_part(self):
-        """Hash marker in the second MIME part is found correctly."""
+        """Package line in the second MIME part is found correctly."""
         eml = (
             "From: a@b.com\r\n"
             "To: c@d.com\r\n"
@@ -606,31 +606,31 @@ class TestFindFarewellHashMarker:
             "Content-Type: text/plain; charset=\"utf-8\"\r\n"
             "\r\n"
             "Hello!\r\n"
-            "Farewell-Hash: 0xdeadbeef\r\n"
+            "Farewell-Package: v1:deadbeef\r\n"
             "--sep--\r\n"
         )
-        idx = find_farewell_hash_marker(eml)
+        idx = find_delivery_package(eml)
         assert idx >= 0
         # The returned offset should point to the start of the marker in the
         # decoded text/plain body.
-        body = "Hello!\r\nFarewell-Hash: 0xdeadbeef\r\n"
-        assert body.find("Farewell-Hash: 0x") == idx
+        body = "Hello!\r\nFarewell-Package: v1:deadbeef\r\n"
+        assert body.find("Farewell-Package: v1:") == idx
 
     def test_single_part_email_with_hash(self):
-        """Single-part (non-multipart) email with the hash marker."""
+        """Single-part (non-multipart) email with the package line."""
         eml = (
             "From: a@b.com\r\n"
             "To: c@d.com\r\n"
             "Content-Type: text/plain; charset=\"utf-8\"\r\n"
             "\r\n"
             "Some preamble text.\r\n"
-            "Farewell-Hash: 0xabcdef0123456789\r\n"
+            "Farewell-Package: v1:abcdef0123456789\r\n"
         )
-        idx = find_farewell_hash_marker(eml)
+        idx = find_delivery_package(eml)
         assert idx >= 0
 
     def test_missing_hash_returns_negative_one(self):
-        """Email with no Farewell-Hash marker returns -1."""
+        """Email with no Farewell-Package line returns -1."""
         eml = (
             "From: a@b.com\r\n"
             "To: c@d.com\r\n"
@@ -638,7 +638,7 @@ class TestFindFarewellHashMarker:
             "\r\n"
             "Just a normal email body, nothing special.\r\n"
         )
-        assert find_farewell_hash_marker(eml) == -1
+        assert find_delivery_package(eml) == -1
 
     def test_empty_body_returns_negative_one(self):
         """Email with an empty body returns -1."""
@@ -648,4 +648,4 @@ class TestFindFarewellHashMarker:
             "Content-Type: text/plain; charset=\"utf-8\"\r\n"
             "\r\n"
         )
-        assert find_farewell_hash_marker(eml) == -1
+        assert find_delivery_package(eml) == -1

@@ -4,7 +4,7 @@ Farewell Claimer Helper Script
 ==============================
 
 A user-friendly tool to help Farewell message claimers:
-1. Send emails to recipients with the required Farewell-Hash
+1. Send emails to recipients with the message's delivery package (Farewell-Package line)
 2. Export sent emails as .eml files
 3. Generate zk-email proofs for the Farewell smart contract
 
@@ -86,6 +86,76 @@ def keccak256_hex(data: bytes) -> str:
             "Install it with: pip install eth-utils"
         )
     return "0x" + _keccak(data).hex()
+
+
+# ============ Delivery Package ============
+#
+# A rewarded message stores deliveryCommitment = Poseidon6(PackBytes(line)),
+# where line is the fixed-width (174-byte) delivery package
+#
+#   Farewell-Package: v1:<sender>:<index>:<s>:<keccak256(C)>:<enc>:<kdf>
+#
+# The zk-email circuit proves that the DKIM-signed body contains this line.
+# The claimer rebuilds it from the claim package; the Poseidon hash itself is
+# checked by the prover (tools/prove_zkemail.mjs) before proving.
+
+DELIVERY_PACKAGE_PREFIX = "Farewell-Package: v1:"
+DELIVERY_PACKAGE_LENGTH = 174
+ENC_AES_128_GCM = 0x01
+KDF_RANDOM = 0x00
+KDF_SHAKE128 = 0x01
+
+
+def scheme_ids(crypto_scheme: str) -> Tuple[int, int]:
+    """Map the on-chain cryptoScheme string to (enc, kdf) package codes."""
+    parts = [p.strip().upper() for p in (crypto_scheme or "AES-128-GCM").split(";") if p.strip()]
+    if not parts or parts[0] != "AES-128-GCM":
+        raise ValueError(f"unsupported payload cipher in cryptoScheme {crypto_scheme!r}")
+    if len(parts) == 1:
+        return ENC_AES_128_GCM, KDF_RANDOM
+    if len(parts) == 2 and parts[1] == "SHAKE128":
+        return ENC_AES_128_GCM, KDF_SHAKE128
+    raise ValueError(f"unsupported key derivation in cryptoScheme {crypto_scheme!r}")
+
+
+def build_delivery_package(owner: str, message_index: int, sk_share, ciphertext_hex: str,
+                           crypto_scheme: str = "") -> str:
+    """Build the 174-byte delivery package line (lowercase hex, fixed width)."""
+    sender = owner.lower().removeprefix("0x")
+    if len(sender) != 40 or any(c not in "0123456789abcdef" for c in sender):
+        raise ValueError("owner must be a 20-byte hex address")
+    s = _parse_int(str(sk_share))
+    if not (0 <= s < (1 << 128)):
+        raise ValueError("skShare must be a 128-bit value")
+    if not (0 <= int(message_index) < (1 << 32)):
+        raise ValueError("messageIndex must fit in 32 bits")
+    ct = bytes.fromhex(ciphertext_hex.removeprefix("0x"))
+    ct_hash = keccak256_hex(ct)[2:]
+    enc, kdf = scheme_ids(crypto_scheme)
+    line = (
+        f"{DELIVERY_PACKAGE_PREFIX}{sender}:{int(message_index):08x}:{s:032x}:"
+        f"{ct_hash}:{enc:02x}:{kdf:02x}"
+    )
+    assert len(line) == DELIVERY_PACKAGE_LENGTH
+    return line
+
+
+def compose_delivery_body(message_body: str, delivery_package: str,
+                          ciphertext_hex: Optional[str] = None) -> str:
+    """Plain-text body: prose, then the ciphertext C, then the package line LAST.
+
+    The prover precomputes the SHA-256 state of everything before the package
+    line, so only the short tail enters the circuit (maxBodyLength = 1024).
+    """
+    lines = [message_body.rstrip(), ""]
+    if ciphertext_hex:
+        hex_ct = ciphertext_hex.lower().removeprefix("0x")
+        lines.append("Farewell-Ciphertext:")
+        lines.extend(hex_ct[i:i + 64] for i in range(0, len(hex_ct), 64))
+        lines.append("")
+    lines.append(delivery_package)
+    lines.append("")
+    return "\r\n".join(lines)
 
 # ============ Configuration ============
 
@@ -513,82 +583,31 @@ def create_farewell_email(
     recipient_email: str,
     subject: str,
     message_body: str,
-    content_hash: str,
+    delivery_package: str,
+    ciphertext_hex: Optional[str] = None,
     attachment_json: Optional[str] = None,
     attachment_filename: Optional[str] = None
-) -> MIMEMultipart:
-    """Create an email with Farewell-Hash embedded and optional JSON attachment."""
-    # Build the text body parts (plain + HTML) as an alternative sub-message
-    body_alt = MIMEMultipart('alternative')
+):
+    """Create a delivery email whose text body ends with the delivery package line.
 
-    # Body with Farewell-Hash
-    body_with_hash = f"""{message_body}
+    The body is a single us-ascii (7bit) text/plain part so the package line
+    appears verbatim in the DKIM-signed bytes (a base64 body would hide it from
+    the circuit). An optional claim package JSON is attached BEFORE the text
+    part, so the package line stays at the end of the MIME body, within the
+    circuit's 1024-byte tail.
+    """
+    body = compose_delivery_body(message_body, delivery_package, ciphertext_hex)
+    text_part = MIMEText(body, 'plain', 'us-ascii')
 
----
-Farewell-Hash: {content_hash}
----
-
-This message was sent via Farewell Protocol (https://farewell.world)
-A zk-email proof may be generated to verify delivery of this message.
-
----
-
-To decrypt your Farewell message, use the attached claim package JSON
-along with your off-chain secret (s') at: https://farewell.world/decrypt/
-Or use the command-line tool: https://github.com/farewell-world/farewell-decrypter
-"""
-
-    # Plain text version
-    text_part = MIMEText(body_with_hash, 'plain', 'utf-8')
-    body_alt.attach(text_part)
-
-    # HTML version
-    html_body = f"""
-<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"></head>
-<body style="font-family: Arial, sans-serif; padding: 20px;">
-    <div style="max-width: 600px; margin: 0 auto;">
-        {message_body.replace(chr(10), '<br>')}
-
-        <hr style="margin: 30px 0; border: none; border-top: 1px solid #ddd;">
-
-        <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; font-family: monospace;">
-            <strong>Farewell-Hash:</strong><br>
-            <code style="word-break: break-all;">{content_hash}</code>
-        </div>
-
-        <p style="color: #666; font-size: 12px; margin-top: 20px;">
-            This message was sent via <a href="https://farewell.world">Farewell Protocol</a>.<br>
-            A zk-email proof may be generated to verify delivery of this message.
-        </p>
-
-        <hr style="margin: 20px 0; border: none; border-top: 1px solid #eee;">
-
-        <p style="color: #888; font-size: 11px;">
-            To decrypt your Farewell message, use the attached claim package JSON
-            along with your off-chain secret (s') at
-            <a href="https://farewell.world/decrypt/" style="color: #3b82f6;">farewell.world/decrypt</a>
-            or using the
-            <a href="https://github.com/farewell-world/farewell-decrypter" style="color: #3b82f6;">command-line tool</a>.
-        </p>
-    </div>
-</body>
-</html>
-"""
-    html_part = MIMEText(html_body, 'html', 'utf-8')
-    body_alt.attach(html_part)
-
-    # If there's an attachment, wrap in mixed; otherwise just use the alternative
     if attachment_json:
         msg = MIMEMultipart('mixed')
-        msg.attach(body_alt)
         att = MIMEApplication(attachment_json.encode('utf-8'), _subtype='json')
         fname = attachment_filename or 'farewell-claim-package.json'
         att.add_header('Content-Disposition', 'attachment', filename=fname)
         msg.attach(att)
+        msg.attach(text_part)
     else:
-        msg = body_alt
+        msg = text_part
 
     # Headers
     msg['From'] = f"{sender_name} <{sender_email}>"
@@ -708,12 +727,11 @@ def compute_dkim_pubkey_hash(domain: Optional[str], selector: Optional[str]) -> 
     return ZERO_HASH_HEX
 
 
-def find_farewell_hash_marker(eml_content: str) -> int:
-    """Find the byte offset of 'Farewell-Hash: 0x' in the email body.
+def find_delivery_package(eml_content: str) -> int:
+    """Find the offset of 'Farewell-Package: v1:' in the text/plain body.
 
-    Returns the offset in the raw body text, or -1 if not found. The external
-    prover may need to adjust this for DKIM canonicalization and SHA precompute
-    split offset.
+    Returns the offset in the decoded text body, or -1 if not found. The
+    external prover recomputes the exact offset in the circuit's decoded body.
     """
     import email
     msg = email.message_from_string(eml_content)
@@ -730,16 +748,14 @@ def find_farewell_hash_marker(eml_content: str) -> int:
         if payload:
             body = payload.decode('utf-8', errors='replace')
 
-    marker = "Farewell-Hash: 0x"
-    idx = body.find(marker)
-    return idx
+    return body.find(DELIVERY_PACKAGE_PREFIX)
 
 
 def run_external_prover(
     prover_cmd: str,
     eml_content: str,
     recipient_email: str,
-    content_hash: str,
+    delivery_commitment: str,
     sender_address: str,
     public_signals: List[str],
 ) -> Dict:
@@ -754,13 +770,13 @@ def run_external_prover(
     """
     import subprocess
 
-    marker_start = find_farewell_hash_marker(eml_content)
+    package_start = find_delivery_package(eml_content)
 
     payload = {
         "recipient": recipient_email,
-        "contentHash": content_hash,
+        "deliveryCommitment": delivery_commitment,
         "senderAddress": sender_address,
-        "contentHashMarkerStart": marker_start,
+        "packageStart": package_start,
         "publicSignals": public_signals,
     }
     try:
@@ -791,15 +807,15 @@ def run_external_prover(
     return result
 
 
-def generate_proof_data(eml_content: str, recipient_email: str, content_hash: str, sender_address: str) -> Dict:
+def generate_proof_data(eml_content: str, recipient_email: str, delivery_commitment: str, sender_address: str) -> Dict:
     """Generate the Groth16 delivery proof that Farewell.proveDelivery expects.
 
     Public signals (see farewell-core/docs/proof-structure.md):
       [0] recipient email commitment — Poseidon(PackBytes(recipient), senderAddress),
           matching the circuit and the site's on-chain commitment
       [1] DKIM public-key hash — PoseidonLarge(121,17) of the RSA modulus
-      [2] payload content hash — keccak256 of the decrypted message body,
-          echoed from the claim package (never recomputed locally)
+      [2] delivery commitment — Poseidon6(PackBytes(package line)) of the
+          delivery package in the email body; must equal m.deliveryCommitment
 
     When ``FAREWELL_PROVER_CMD`` is set, the external prover (prove_zkemail.mjs)
     computes the real Groth16 proof and correct publicSignals from the circuit.
@@ -814,12 +830,12 @@ def generate_proof_data(eml_content: str, recipient_email: str, content_hash: st
     dkim_domain, dkim_selector = extract_dkim_domain_and_selector(eml_content)
     dkim_pubkey_hash = compute_dkim_pubkey_hash(dkim_domain, dkim_selector)
 
-    public_signals = [recipient_hash, dkim_pubkey_hash, content_hash]
+    public_signals = [recipient_hash, dkim_pubkey_hash, delivery_commitment]
 
     prover_cmd = os.environ.get("FAREWELL_PROVER_CMD", "").strip()
     if prover_cmd:
         external = run_external_prover(
-            prover_cmd, eml_content, recipient_normalized, content_hash, sender_address, public_signals
+            prover_cmd, eml_content, recipient_normalized, delivery_commitment, sender_address, public_signals
         )
         return {
             "pA": external["pA"],
@@ -984,11 +1000,12 @@ def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
     Handle the claim package format from Farewell UI (type: farewell-claim-package).
 
     The claimer does not decrypt the message — only the recipient can do that
-    using their off-chain secret (s'). The claimer just needs the recipients,
-    content hash, and subject to send the email and generate proofs.
+    using their off-chain secret (s'). The claimer rebuilds the delivery
+    package line from (owner, messageIndex, skShare, encryptedPayload,
+    cryptoScheme), emails it, and proves delivery against deliveryCommitment.
     """
     # Validate required fields
-    required = ['recipients', 'contentHash']
+    required = ['recipients', 'owner', 'skShare', 'encryptedPayload']
     for field in required:
         if field not in data:
             print_error(f"Claim package missing '{field}' field")
@@ -998,9 +1015,21 @@ def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
     if isinstance(recipients, str):
         recipients = [r.strip() for r in recipients.split(',') if r.strip()]
 
-    content_hash = data['contentHash']
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
+    try:
+        delivery_package = build_delivery_package(
+            data['owner'], int(data.get('messageIndex', 0)), data['skShare'],
+            data['encryptedPayload'], data.get('cryptoScheme', ''),
+        )
+    except (ValueError, RuntimeError) as e:
+        print_error(f"Cannot build delivery package: {e}")
+        return None
+    if data.get('deliveryPackage') and data['deliveryPackage'] != delivery_package:
+        print_error("Claim package 'deliveryPackage' does not match its skShare/encryptedPayload/owner/index")
+        return None
+
+    delivery_commitment = data.get('deliveryCommitment', '')
+    if delivery_commitment and not delivery_commitment.startswith('0x'):
+        delivery_commitment = '0x' + delivery_commitment
 
     owner = data.get('owner', 'someone')
     sender_name = data.get('senderName', '')
@@ -1026,7 +1055,7 @@ def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
         f"You have received a Farewell message from {display_owner}.\n"
         f"\n"
         f"To read the message, you will need:\n"
-        f"  1. The claim package JSON file (attached or shared separately)\n"
+        f"  1. The ciphertext and the Farewell-Package line below (or the attached claim package JSON)\n"
         f"{secret_instructions}"
         f"\n"
         f"Decrypt your message at: https://farewell.world/decrypt/\n"
@@ -1035,7 +1064,9 @@ def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
 
     result = {
         "recipients": recipients,
-        "content_hash": content_hash,
+        "delivery_package": delivery_package,
+        "delivery_commitment": delivery_commitment,
+        "ciphertext_hex": data['encryptedPayload'],
         "message": message,
         "subject": data.get('subject', 'Farewell Message Delivery'),
         "owner": data.get('owner', ''),
@@ -1049,7 +1080,9 @@ def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
 
     print_success(f"Loaded claim package from: {filepath}")
     print_info(f"  Recipients: {len(result['recipients'])}")
-    print_info(f"  Content hash: {result['content_hash'][:20]}...")
+    print_info(f"  Delivery commitment: {(delivery_commitment or '(missing)')[:20]}...")
+    if not delivery_commitment:
+        print_warning("No deliveryCommitment in the claim package; proofs cannot be checked before submission.")
     if crypto_scheme:
         print_info(f"  Crypto scheme: {crypto_scheme}")
     if passphrase_hint:
@@ -1072,15 +1105,20 @@ def load_message_from_file(filepath: str) -> Optional[Dict]:
         "recipients": ["email@example.com"],
         "skShare": "0x...",
         "encryptedPayload": "0x...",
-        "contentHash": "0x...",
+        "owner": "0x...",
+        "messageIndex": 0,
+        "cryptoScheme": "AES-128-GCM",
+        "deliveryPackage": "Farewell-Package: v1:...",
+        "deliveryCommitment": "0x...",
         "subject": "..."
     }
 
-    2. Direct format (pre-decrypted):
+    2. Direct format (package line already built):
     {
         "recipients": ["email1@example.com"],
-        "contentHash": "0x1234...",
-        "message": "The farewell message content...",
+        "deliveryPackage": "Farewell-Package: v1:...",
+        "deliveryCommitment": "0x...",
+        "message": "Text shown above the package line",
         "subject": "Optional custom subject"
     }
     """
@@ -1102,8 +1140,8 @@ def load_message_from_file(filepath: str) -> Optional[Dict]:
     if 'recipients' not in data:
         print_error("Missing 'recipients' field in JSON")
         return None
-    if 'contentHash' not in data and 'content_hash' not in data:
-        print_error("Missing 'contentHash' field in JSON")
+    if 'deliveryPackage' not in data:
+        print_error("Missing 'deliveryPackage' field in JSON")
         return None
     if 'message' not in data:
         print_error("Missing 'message' field in JSON")
@@ -1114,20 +1152,25 @@ def load_message_from_file(filepath: str) -> Optional[Dict]:
     if isinstance(recipients, str):
         recipients = [r.strip() for r in recipients.split(',') if r.strip()]
 
-    content_hash = data.get('contentHash') or data.get('content_hash', '')
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
+    delivery_package = data['deliveryPackage']
+    if not (delivery_package.startswith(DELIVERY_PACKAGE_PREFIX) and len(delivery_package) == DELIVERY_PACKAGE_LENGTH):
+        print_error("'deliveryPackage' is not a 174-byte 'Farewell-Package: v1:' line")
+        return None
 
     result = {
         "recipients": recipients,
-        "content_hash": content_hash,
+        "delivery_package": delivery_package,
+        "delivery_commitment": data.get('deliveryCommitment', ''),
+        "ciphertext_hex": data.get('encryptedPayload'),
         "message": data['message'],
-        "subject": data.get('subject', 'Farewell Message Delivery')
+        "subject": data.get('subject', 'Farewell Message Delivery'),
+        "owner": data.get('owner', ''),
+        "message_index": data.get('messageIndex', 0),
     }
 
     print_success(f"Loaded message data from: {filepath}")
     print_info(f"  Recipients: {len(result['recipients'])}")
-    print_info(f"  Content hash: {result['content_hash'][:20]}...")
+    print_info(f"  Delivery commitment: {(result['delivery_commitment'] or '(missing)')[:20]}...")
 
     return result
 
@@ -1142,9 +1185,13 @@ def get_message_info() -> Dict:
     recipients = prompt("Recipient email(s) (comma-separated for multiple)").split(',')
     recipients = [r.strip() for r in recipients if r.strip()]
 
-    content_hash = prompt("Payload Content Hash (from contract, starts with 0x)")
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
+    owner = prompt("Message owner address (0x...)")
+    message_index = int(prompt("Message index", "0"))
+    sk_share = prompt("On-chain key share s (skShare, decimal or 0x hex)")
+    ciphertext_hex = prompt("Encrypted payload C (0x hex, from retrieve())")
+    crypto_scheme = prompt("Crypto scheme", "AES-128-GCM")
+    delivery_commitment = prompt("Delivery commitment (from getMessageRewardInfo, 0x...)")
+    delivery_package = build_delivery_package(owner, message_index, sk_share, ciphertext_hex, crypto_scheme)
 
     message_content = []
     print_info("Enter the message content (end with an empty line):")
@@ -1156,9 +1203,13 @@ def get_message_info() -> Dict:
 
     return {
         "recipients": recipients,
-        "content_hash": content_hash,
+        "delivery_package": delivery_package,
+        "delivery_commitment": delivery_commitment,
+        "ciphertext_hex": ciphertext_hex,
         "message": "\n".join(message_content),
-        "subject": "Farewell Message Delivery"
+        "subject": "Farewell Message Delivery",
+        "owner": owner,
+        "message_index": message_index,
     }
 
 def main_flow(message_file: Optional[str] = None):
@@ -1215,7 +1266,8 @@ This tool will help you:
     print_section("Summary")
     print(f"  {Fore.WHITE}From:{Style.RESET_ALL} {smtp_config.email}")
     print(f"  {Fore.WHITE}Recipients:{Style.RESET_ALL} {', '.join(msg_info['recipients'])}")
-    print(f"  {Fore.WHITE}Content Hash:{Style.RESET_ALL} {msg_info['content_hash']}")
+    print(f"  {Fore.WHITE}Delivery package:{Style.RESET_ALL} {msg_info['delivery_package']}")
+    print(f"  {Fore.WHITE}Delivery commitment:{Style.RESET_ALL} {msg_info.get('delivery_commitment') or '(missing)'}")
     print(f"  {Fore.WHITE}Message Preview:{Style.RESET_ALL}")
     for line in msg_info['message'].split('\n')[:3]:
         print(f"    {Fore.CYAN}{line[:60]}{'...' if len(line) > 60 else ''}{Style.RESET_ALL}")
@@ -1244,7 +1296,8 @@ This tool will help you:
             recipient_email=recipient,
             subject=subject,
             message_body=msg_info['message'],
-            content_hash=msg_info['content_hash'],
+            delivery_package=msg_info['delivery_package'],
+            ciphertext_hex=msg_info.get('ciphertext_hex'),
             attachment_json=msg_info.get('claim_package_json'),
             attachment_filename=msg_info.get('claim_package_filename'),
         )
@@ -1273,7 +1326,7 @@ This tool will help you:
         else:
             print_error("DKIM-Signature header missing — publicSignals[1] will be zero.")
         try:
-            proof = generate_proof_data(raw_msg, recipient, msg_info['content_hash'], msg_info.get('owner', ''))
+            proof = generate_proof_data(raw_msg, recipient, msg_info.get('delivery_commitment', ''), msg_info.get('owner', ''))
         except RuntimeError as e:
             print_error(f"Proof generation failed: {e}")
             results.append({"recipient": recipient, "success": False, "error": str(e)})
@@ -1377,14 +1430,16 @@ Supports two JSON formats:
     "recipients": ["alice@example.com"],
     "skShare": "0x...",
     "encryptedPayload": "0x...",
-    "contentHash": "0x..."
+    "owner": "0x...", "messageIndex": 0,
+    "deliveryCommitment": "0x..."
   }
 
-  Direct format (pre-decrypted message):
+  Direct format (package line already built):
   {
     "recipients": ["alice@example.com"],
-    "contentHash": "0x1234...",
-    "message": "Your farewell message content..."
+    "deliveryPackage": "Farewell-Package: v1:...",
+    "deliveryCommitment": "0x...",
+    "message": "Text shown above the package line"
   }
 
 Export the claim package JSON from the Farewell UI after claiming a message.

@@ -90,7 +90,7 @@ python farewell_claimer.py
 The tool will guide you through:
 
 1. **SMTP Configuration** - Select your email provider and enter credentials
-2. **Message Information** - Enter recipient emails, content hash, and message
+2. **Message Information** - Enter recipient emails, the delivery package fields (owner, index, `s`, ciphertext, scheme), the delivery commitment, and a short note
 3. **Send & Prove** - Emails are sent and proofs are generated automatically
 
 ### JSON File Formats
@@ -106,21 +106,28 @@ The tool supports two input formats:
   "skShare": "0x...",
   "encryptedPayload": "0x...",
   "contentHash": "0x1234...",
+  "deliveryPackage": "Farewell-Package: v1:...",
+  "deliveryCommitment": "0x...",
+  "cryptoScheme": "AES-128-GCM",
   "subject": "Farewell Message Delivery",
   "owner": "0x...",
+  "messageIndex": 0,
   "senderName": "Alice"
 }
 ```
 
 `senderName` is optional — the display name of the farewell sender. When present, the claimer uses it instead of the raw owner address in instruction messages.
 
-**Direct format** (pre-decrypted message, for manual use):
+The claimer rebuilds the delivery package line from `owner`, `messageIndex`, `skShare`, `encryptedPayload` and `cryptoScheme` and refuses a claim package whose `deliveryPackage` disagrees. `contentHash` is the on-chain message hash and is informational.
+
+**Direct format** (package line already built, for manual use):
 
 ```json
 {
   "recipients": ["alice@example.com", "bob@example.com"],
-  "contentHash": "0x1234567890abcdef...",
-  "message": "Your farewell message content...",
+  "deliveryPackage": "Farewell-Package: v1:<sender>:<index>:<s>:<keccak256(C)>:<enc>:<kdf>",
+  "deliveryCommitment": "0x...",
+  "message": "Text shown above the package line",
   "subject": "Optional custom subject"
 }
 ```
@@ -256,7 +263,7 @@ This is the [key sharing scheme](https://github.com/farewell-world/farewell-core
 ### Email Sending
 
 1. Connects to your SMTP server with TLS encryption
-2. Creates a properly formatted email with the `Farewell-Hash` embedded in the body
+2. Creates a plain-text (7bit) email whose body carries the ciphertext and ends with the `Farewell-Package` line (the claim package JSON, if attached, precedes the text part)
 3. Sends the email and captures the raw message for proof generation
 
 ### Proof Generation
@@ -270,7 +277,7 @@ This is the [key sharing scheme](https://github.com/farewell-world/farewell-core
 The generated proofs are designed to work with zk-email circuits that verify:
 - The email was signed with a valid DKIM signature
 - The recipient (TO field) matches the committed hash
-- The email body contains the correct `Farewell-Hash`
+- The email body contains the message's delivery package (including the key share `s`), whose Poseidon hash equals the on-chain `deliveryCommitment`
 
 ## Troubleshooting
 

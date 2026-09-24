@@ -70,7 +70,12 @@ def sample_message_info():
     """Sample message information."""
     return {
         "recipients": ["recipient1@test.com", "recipient2@test.com"],
-        "content_hash": "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        "delivery_package": (
+            "Farewell-Package: v1:70997970c51812dc3a010c7d01b50e0d17dc79c8:00000003:"
+            "0123456789abcdef0011223344556677:"
+            "d4fd4e189132273036449fc9e11198c739161b4c0116a9a2dccdfa1c492006f1:01:01"
+        ),
+        "delivery_commitment": "0x" + "12" * 32,
         "message": "This is a farewell message.\n\nWith love,\nSender"
     }
 
@@ -91,11 +96,7 @@ Content-Type: text/plain; charset="utf-8"
 
 This is a farewell message.
 
----
-Farewell-Hash: 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
----
-
-This message was sent via Farewell Protocol (https://farewell.world)
+Farewell-Package: v1:70997970c51812dc3a010c7d01b50e0d17dc79c8:00000003:0123456789abcdef0011223344556677:d4fd4e189132273036449fc9e11198c739161b4c0116a9a2dccdfa1c492006f1:01:01
 --boundary123--
 """
 
@@ -117,7 +118,7 @@ def gmail_dkim_eml_content():
         "MIME-Version: 1.0\r\n"
         "Content-Type: text/plain; charset=\"utf-8\"\r\n"
         "\r\n"
-        "Body with Farewell-Hash: 0x1111111111111111111111111111111111111111111111111111111111111111\r\n"
+        "Body\r\nFarewell-Package: v1:70997970c51812dc3a010c7d01b50e0d17dc79c8:00000003:0123456789abcdef0011223344556677:d4fd4e189132273036449fc9e11198c739161b4c0116a9a2dccdfa1c492006f1:01:01\r\n"
     )
 
 
