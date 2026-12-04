@@ -65,47 +65,39 @@ def smtp_config_ssl():
     )
 
 
-@pytest.fixture
-def sample_message_info():
-    """Sample message information."""
-    return {
-        "recipients": ["recipient1@test.com", "recipient2@test.com"],
-        "content_hash": "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-        "message": "This is a farewell message.\n\nWith love,\nSender"
-    }
+from tests.vectors import PACKAGE_LINE_SHAKE
 
 
 @pytest.fixture
 def sample_eml_content():
-    """Sample .eml file content."""
-    return """From: Test Sender <sender@test.com>
+    """Sample delivery .eml (no DKIM signature) carrying a package line."""
+    return f"""From: Test Sender <sender@test.com>
 To: recipient@test.com
 Subject: Farewell Message Delivery
 Date: Thu, 30 Jan 2025 12:00:00 +0000
 Message-ID: <test123@test.com>
 MIME-Version: 1.0
-Content-Type: multipart/alternative; boundary="boundary123"
+Content-Type: text/plain; charset="us-ascii"
+Content-Transfer-Encoding: 7bit
 
---boundary123
-Content-Type: text/plain; charset="utf-8"
+You have received a Farewell message.
 
-This is a farewell message.
+Farewell-Ciphertext:
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 
----
-Farewell-Hash: 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
----
-
-This message was sent via Farewell Protocol (https://farewell.world)
---boundary123--
+{PACKAGE_LINE_SHAKE}
 """
 
 
 @pytest.fixture
 def gmail_dkim_eml_content():
-    """.eml with a realistic folded Gmail DKIM-Signature header."""
+    """.eml with a realistic folded Gmail DKIM-Signature header and a
+    quoted-printable body whose package line is soft-wrapped."""
+    line = PACKAGE_LINE_SHAKE
+    qp_line = line[:75] + "=\r\n" + line[75:150] + "=\r\n" + line[150:]
     return (
         "From: Test Sender <sender@example.com>\r\n"
-        "To: alice@example.com\r\n"
+        "To: recipient@test.com\r\n"
         "Subject: Farewell Message Delivery\r\n"
         "Date: Thu, 18 Apr 2026 11:28:00 +0000\r\n"
         "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;\r\n"
@@ -116,8 +108,11 @@ def gmail_dkim_eml_content():
         "Message-ID: <dkim-sample@example.com>\r\n"
         "MIME-Version: 1.0\r\n"
         "Content-Type: text/plain; charset=\"utf-8\"\r\n"
+        "Content-Transfer-Encoding: quoted-printable\r\n"
         "\r\n"
-        "Body with Farewell-Hash: 0x1111111111111111111111111111111111111111111111111111111111111111\r\n"
+        "Adeus, Jo=C3=A3o.\r\n"
+        "\r\n"
+        f"{qp_line}\r\n"
     )
 
 

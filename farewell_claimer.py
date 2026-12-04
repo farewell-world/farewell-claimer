@@ -4,17 +4,19 @@ Farewell Claimer Helper Script
 ==============================
 
 A user-friendly tool to help Farewell message claimers:
-1. Send emails to recipients with the required Farewell-Hash
+1. Email each recipient the ciphertext and the message's delivery package
+   (the "Farewell-Package: v1:..." line that carries the on-chain share s)
 2. Export sent emails as .eml files
-3. Generate zk-email proofs for the Farewell smart contract
+3. Generate zk-email proofs from the DKIM-signed copies, for
+   FarewellExtension.proveDelivery
 
 Requirements:
-    pip install colorama google-auth-oauthlib google-api-python-client cryptography
+    pip install -r requirements.txt
 
 Usage:
-    python farewell_claimer.py                      # Interactive mode
-    python farewell_claimer.py message.json         # Load from file
-    python farewell_claimer.py -f message.json      # Load from file (explicit)
+    python farewell_claimer.py claim.json                    # Send emails
+    python farewell_claimer.py -f claim.json                 # Same (explicit)
+    python farewell_claimer.py claim.json --prove a.eml ...  # Prove delivery
 
 Author: Farewell Protocol
 License: BSD 3-Clause
@@ -24,13 +26,12 @@ import os
 import sys
 import json
 import smtplib
-import hashlib
 import time
 import base64
 import argparse
 from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.mime.application import MIMEApplication
+from email.charset import Charset, QP
+from email.message import Message
 from email.utils import formatdate, make_msgid
 from datetime import datetime
 from pathlib import Path
@@ -56,17 +57,8 @@ try:
 except ImportError:
     pass  # OAuth is optional, will use password-based auth
 
-# Optional: AES-GCM decryption for claim packages
-AES_AVAILABLE = False
-try:
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    AES_AVAILABLE = True
-except ImportError:
-    pass  # AES decryption is optional, only needed for claim packages
-
-# Ethereum-flavored keccak256 (NOT SHA3-256 — they differ in padding)
-# Required so that publicSignals[0] matches on-chain m.recipientEmailHashes,
-# which the Farewell site computes via ethers.keccak256(toUtf8Bytes(...)).
+# Ethereum-flavored keccak256 (NOT SHA3-256; they differ in padding).
+# The delivery package carries keccak256(C) of the stored ciphertext C.
 try:
     from eth_utils import keccak as _keccak  # type: ignore
 except ImportError:  # pragma: no cover
@@ -76,9 +68,8 @@ except ImportError:  # pragma: no cover
 def keccak256_hex(data: bytes) -> str:
     """Keccak-256 of bytes, returned as 0x-prefixed hex string.
 
-    Uses eth_utils.keccak if available. This is the same hash the Farewell
-    site uses for on-chain email commitments, so proofs produced by the
-    claimer line up with the commitments the contract stores.
+    Same semantics as ethers.keccak256, which the Farewell client uses for the
+    ciphertext digest inside the delivery package.
     """
     if _keccak is None:
         raise RuntimeError(
@@ -346,7 +337,7 @@ def setup_gmail_oauth() -> Optional[SMTPConfig]:
     )
 
 
-def send_email_gmail_api(config: SMTPConfig, email_msg: MIMEMultipart, recipient: str) -> Tuple[bool, str]:
+def send_email_gmail_api(config: SMTPConfig, email_msg: Message, recipient: str) -> Tuple[bool, str]:
     """Send email using Gmail API (OAuth)."""
     if not GOOGLE_OAUTH_AVAILABLE:
         return False, "Google OAuth libraries not installed"
@@ -505,7 +496,137 @@ def test_smtp_connection(config: SMTPConfig) -> bool:
         print_error(f"Connection failed: {str(e)}")
         return False
 
+# ============ Delivery Package ============
+#
+# The delivery package is the fixed-width line the claimer must email to each
+# recipient. It matches farewell-core circuits/farewell_delivery.circom (v3)
+# and test/helpers/deliveryPackage.ts:
+#
+#   Farewell-Package: v1:<sender>:<index>:<s>:<ctHash>:<enc>:<kdf>
+#
+#   sender  40 hex  message owner's address (no 0x)
+#   index    8 hex  message index (uint32)
+#   s       32 hex  on-chain key share s (128-bit, big-endian)
+#   ctHash  64 hex  keccak256 of the stored ciphertext C (m.payload)
+#   enc      2 hex  01 = AES-128-GCM
+#   kdf      2 hex  00 = random s', 01 = SHAKE128(passphrase)
+#
+# The sender stored deliveryCommitment = Poseidon6(PackBytes(line)) on-chain.
+# The prover (tools/prove_zkemail.mjs) checks the Poseidon commitment; here we
+# check that the line is the one determined by the claim package fields.
+
+DELIVERY_PACKAGE_PREFIX = "Farewell-Package: v1:"
+DELIVERY_PACKAGE_LENGTH = 174
+ENC_AES_128_GCM = 0x01
+KDF_RANDOM = 0x00
+KDF_SHAKE128 = 0x01
+
+_HEX_DIGITS = set("0123456789abcdef")
+
+
+def _strip_0x(value: str) -> str:
+    value = value.strip()
+    return value[2:] if value[:2].lower() == "0x" else value
+
+
+def scheme_codes(crypto_scheme: str) -> Tuple[int, int]:
+    """Map the on-chain cryptoScheme string to the package (enc, kdf) codes."""
+    scheme = (crypto_scheme or "").strip()
+    if scheme in ("", "AES-128-GCM"):
+        return ENC_AES_128_GCM, KDF_RANDOM
+    if scheme == "AES-128-GCM;SHAKE128":
+        return ENC_AES_128_GCM, KDF_SHAKE128
+    raise ValueError(f"unsupported cryptoScheme {crypto_scheme!r}")
+
+
+def _hex_field(value: int, width: int) -> str:
+    if value < 0 or value >= 1 << (4 * width):
+        raise ValueError(f"value does not fit in {width} hex chars")
+    return format(value, "x").zfill(width)
+
+
+def build_delivery_package(
+    owner: str,
+    message_index: int,
+    sk_share: int,
+    ciphertext_hex: str,
+    crypto_scheme: str = "",
+) -> str:
+    """Build the 174-byte delivery package line for one message."""
+    sender = _strip_0x(owner).lower()
+    if len(sender) != 40 or not set(sender) <= _HEX_DIGITS:
+        raise ValueError(f"invalid owner address {owner!r}")
+    ciphertext = bytes.fromhex(_strip_0x(ciphertext_hex))
+    ct_hash = _strip_0x(keccak256_hex(ciphertext))
+    enc, kdf = scheme_codes(crypto_scheme)
+    line = DELIVERY_PACKAGE_PREFIX + ":".join([
+        sender,
+        _hex_field(int(message_index), 8),
+        _hex_field(int(sk_share), 32),
+        ct_hash,
+        _hex_field(enc, 2),
+        _hex_field(kdf, 2),
+    ])
+    if len(line) != DELIVERY_PACKAGE_LENGTH:
+        raise ValueError(f"bad package length {len(line)}")
+    return line
+
+
+def parse_delivery_package(line: str) -> Dict:
+    """Parse and validate a delivery package line."""
+    line = line.strip()
+    if len(line) != DELIVERY_PACKAGE_LENGTH or not line.startswith(DELIVERY_PACKAGE_PREFIX):
+        raise ValueError("not a Farewell-Package v1 line")
+    fields = line[len(DELIVERY_PACKAGE_PREFIX):].split(":")
+    widths = [40, 8, 32, 64, 2, 2]
+    if len(fields) != len(widths):
+        raise ValueError("delivery package must have 6 fields")
+    for field, width in zip(fields, widths):
+        if len(field) != width or not set(field) <= _HEX_DIGITS:
+            raise ValueError("delivery package fields must be fixed-width lowercase hex")
+    sender, index, s, ct_hash, enc, kdf = fields
+    return {
+        "owner": "0x" + sender,
+        "message_index": int(index, 16),
+        "sk_share": int(s, 16),
+        "ct_hash": "0x" + ct_hash,
+        "enc": int(enc, 16),
+        "kdf": int(kdf, 16),
+    }
+
+
+def _normalize_commitment(value) -> Optional[str]:
+    """Return a 0x-prefixed 32-byte hex commitment, or None if absent."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, int):
+        n = value
+    else:
+        text = str(value).strip()
+        n = int(text, 16) if text[:2].lower() == "0x" else int(text, 10)
+    return "0x" + format(n, "x").zfill(64)
+
+
 # ============ Email Sending ============
+
+def build_delivery_body(message_body: str, ciphertext_hex: str, package_line: str) -> str:
+    """Plain-text delivery body: prose, the ciphertext, then the package line.
+
+    The package line must be the last content of the body: the prover
+    precomputes the SHA-256 state of everything before it, and only the tail
+    (at most 1024 bytes) enters the circuit.
+    """
+    ct = _strip_0x(ciphertext_hex).lower()
+    wrapped = "\n".join(ct[i:i + 64] for i in range(0, len(ct), 64))
+    return (
+        f"{message_body.rstrip()}\n"
+        f"\n"
+        f"Farewell-Ciphertext:\n"
+        f"{wrapped}\n"
+        f"\n"
+        f"{package_line}\n"
+    )
+
 
 def create_farewell_email(
     sender_email: str,
@@ -513,93 +634,33 @@ def create_farewell_email(
     recipient_email: str,
     subject: str,
     message_body: str,
-    content_hash: str,
-    attachment_json: Optional[str] = None,
-    attachment_filename: Optional[str] = None
-) -> MIMEMultipart:
-    """Create an email with Farewell-Hash embedded and optional JSON attachment."""
-    # Build the text body parts (plain + HTML) as an alternative sub-message
-    body_alt = MIMEMultipart('alternative')
+    ciphertext_hex: str,
+    package_line: str,
+) -> MIMEText:
+    """Create the single-part text/plain delivery email.
 
-    # Body with Farewell-Hash
-    body_with_hash = f"""{message_body}
-
----
-Farewell-Hash: {content_hash}
----
-
-This message was sent via Farewell Protocol (https://farewell.world)
-A zk-email proof may be generated to verify delivery of this message.
-
----
-
-To decrypt your Farewell message, use the attached claim package JSON
-along with your off-chain secret (s') at: https://farewell.world/decrypt/
-Or use the command-line tool: https://github.com/farewell-world/farewell-decrypter
-"""
-
-    # Plain text version
-    text_part = MIMEText(body_with_hash, 'plain', 'utf-8')
-    body_alt.attach(text_part)
-
-    # HTML version
-    html_body = f"""
-<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"></head>
-<body style="font-family: Arial, sans-serif; padding: 20px;">
-    <div style="max-width: 600px; margin: 0 auto;">
-        {message_body.replace(chr(10), '<br>')}
-
-        <hr style="margin: 30px 0; border: none; border-top: 1px solid #ddd;">
-
-        <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; font-family: monospace;">
-            <strong>Farewell-Hash:</strong><br>
-            <code style="word-break: break-all;">{content_hash}</code>
-        </div>
-
-        <p style="color: #666; font-size: 12px; margin-top: 20px;">
-            This message was sent via <a href="https://farewell.world">Farewell Protocol</a>.<br>
-            A zk-email proof may be generated to verify delivery of this message.
-        </p>
-
-        <hr style="margin: 20px 0; border: none; border-top: 1px solid #eee;">
-
-        <p style="color: #888; font-size: 11px;">
-            To decrypt your Farewell message, use the attached claim package JSON
-            along with your off-chain secret (s') at
-            <a href="https://farewell.world/decrypt/" style="color: #3b82f6;">farewell.world/decrypt</a>
-            or using the
-            <a href="https://github.com/farewell-world/farewell-decrypter" style="color: #3b82f6;">command-line tool</a>.
-        </p>
-    </div>
-</body>
-</html>
-"""
-    html_part = MIMEText(html_body, 'html', 'utf-8')
-    body_alt.attach(html_part)
-
-    # If there's an attachment, wrap in mixed; otherwise just use the alternative
-    if attachment_json:
-        msg = MIMEMultipart('mixed')
-        msg.attach(body_alt)
-        att = MIMEApplication(attachment_json.encode('utf-8'), _subtype='json')
-        fname = attachment_filename or 'farewell-claim-package.json'
-        att.add_header('Content-Disposition', 'attachment', filename=fname)
-        msg.attach(att)
+    One text part only (no HTML alternative, no attachment), so the package
+    line stays at the end of the DKIM-signed body. The To: header carries
+    exactly the bare, lowercase recipient address, because the circuit hashes
+    the signed To: value and compares it with the on-chain commitment.
+    """
+    body = build_delivery_body(message_body, ciphertext_hex, package_line)
+    if body.isascii():
+        msg = MIMEText(body, 'plain', 'us-ascii')  # 7bit, no re-wrapping
     else:
-        msg = body_alt
+        cs = Charset('utf-8')
+        cs.body_encoding = QP  # keep the package line readable (no base64)
+        msg = MIMEText(body, 'plain', cs)
 
-    # Headers
     msg['From'] = f"{sender_name} <{sender_email}>"
-    msg['To'] = recipient_email
+    msg['To'] = recipient_email.strip().lower()
     msg['Subject'] = subject
     msg['Date'] = formatdate(localtime=True)
     msg['Message-ID'] = make_msgid(domain=sender_email.split('@')[1])
 
     return msg
 
-def send_email(config: SMTPConfig, email_msg: MIMEMultipart, recipient: str) -> Tuple[bool, str]:
+def send_email(config: SMTPConfig, email_msg: Message, recipient: str) -> Tuple[bool, str]:
     """Send an email and return (success, raw_message)."""
     # Use Gmail API if OAuth is configured
     if config.use_oauth:
@@ -708,60 +769,68 @@ def compute_dkim_pubkey_hash(domain: Optional[str], selector: Optional[str]) -> 
     return ZERO_HASH_HEX
 
 
-def find_farewell_hash_marker(eml_content: str) -> int:
-    """Find the byte offset of 'Farewell-Hash: 0x' in the email body.
 
-    Returns the offset in the raw body text, or -1 if not found. The external
-    prover may need to adjust this for DKIM canonicalization and SHA precompute
-    split offset.
-    """
+def _text_bodies(eml_content: str) -> List[str]:
+    """Decoded text/plain bodies of an .eml (transfer encoding removed)."""
     import email
     msg = email.message_from_string(eml_content)
-    body = ""
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == 'text/plain':
-                payload = part.get_payload(decode=True)
-                if payload:
-                    body = payload.decode('utf-8', errors='replace')
-                    break
-    else:
-        payload = msg.get_payload(decode=True)
+    bodies = []
+    for part in msg.walk():
+        if part.get_content_maintype() == 'multipart':
+            continue
+        if part.get_content_type() != 'text/plain':
+            continue
+        payload = part.get_payload(decode=True)
         if payload:
-            body = payload.decode('utf-8', errors='replace')
+            charset = part.get_content_charset() or 'utf-8'
+            bodies.append(payload.decode(charset, errors='replace'))
+    return bodies
 
-    marker = "Farewell-Hash: 0x"
-    idx = body.find(marker)
-    return idx
+
+def find_delivery_package(eml_content: str) -> Optional[str]:
+    """Return the 'Farewell-Package: v1:' line from the decoded text body, or None."""
+    for body in _text_bodies(eml_content):
+        idx = body.find(DELIVERY_PACKAGE_PREFIX)
+        if idx != -1:
+            return body[idx:idx + DELIVERY_PACKAGE_LENGTH]
+    return None
+
+
+def get_to_address(eml_content: str) -> Optional[str]:
+    """The bare To: address of an .eml, lowercased (None if absent)."""
+    import email
+    from email.utils import getaddresses
+    msg = email.message_from_string(eml_content)
+    addresses = [addr for _, addr in getaddresses(msg.get_all('To', [])) if addr]
+    if len(addresses) != 1:
+        return None
+    return addresses[0].strip().lower()
 
 
 def run_external_prover(
     prover_cmd: str,
     eml_content: str,
     recipient_email: str,
-    content_hash: str,
     sender_address: str,
-    public_signals: List[str],
+    delivery_commitment: Optional[str],
+    delivery_package: Optional[str] = None,
 ) -> Dict:
     """Shell out to a user-supplied Groth16 prover.
 
-    The command receives the .eml file on stdin and a JSON blob describing
-    the expected public signals on the first line of stdin. It must print a
-    JSON object with pA/pB/pC fields to stdout. This is the extension point
-    for real zk-email circuit integration (e.g. snarkjs, prove.email CLI,
-    Rust prover). Fail loudly on any non-zero exit or malformed output —
-    we'd rather stop the user than ship a broken proof.
+    The command receives one JSON header line on stdin
+    {"recipient", "senderAddress", "deliveryCommitment", "deliveryPackage"},
+    followed by the raw DKIM-signed .eml. It must print a JSON object with
+    pA/pB/pC/publicSignals to stdout. The reference implementation is
+    tools/prove_zkemail.mjs. Fail loudly on any non-zero exit or malformed
+    output; we would rather stop the user than ship a broken proof.
     """
     import subprocess
 
-    marker_start = find_farewell_hash_marker(eml_content)
-
     payload = {
         "recipient": recipient_email,
-        "contentHash": content_hash,
         "senderAddress": sender_address,
-        "contentHashMarkerStart": marker_start,
-        "publicSignals": public_signals,
+        "deliveryCommitment": delivery_commitment,
+        "deliveryPackage": delivery_package,
     }
     try:
         proc = subprocess.run(
@@ -770,66 +839,72 @@ def run_external_prover(
             input=json.dumps(payload) + "\n" + eml_content,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=1800,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"external prover timed out after 120s: {exc}") from exc
+        raise RuntimeError(f"external prover timed out: {exc}") from exc
 
     if proc.returncode != 0:
         raise RuntimeError(
             f"external prover exited {proc.returncode}\nstderr: {proc.stderr.strip()}"
         )
     try:
-        result = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as exc:
         raise RuntimeError(
             f"external prover output is not JSON: {proc.stdout!r}"
         ) from exc
-    for key in ("pA", "pB", "pC"):
+    for key in ("pA", "pB", "pC", "publicSignals"):
         if key not in result:
             raise RuntimeError(f"external prover output missing '{key}' field")
+    if not isinstance(result["publicSignals"], list) or len(result["publicSignals"]) < 4:
+        raise RuntimeError("external prover output must have 4 publicSignals")
     return result
 
 
-def generate_proof_data(eml_content: str, recipient_email: str, content_hash: str, sender_address: str) -> Dict:
-    """Generate the Groth16 delivery proof that Farewell.proveDelivery expects.
+def generate_proof_data(
+    eml_content: str,
+    recipient_email: str,
+    sender_address: str,
+    delivery_commitment: Optional[str],
+    delivery_package: Optional[str] = None,
+) -> Dict:
+    """Generate the Groth16 delivery proof that proveDelivery expects.
 
-    Public signals (see farewell-core/docs/proof-structure.md):
-      [0] recipient email commitment — Poseidon(PackBytes(recipient), senderAddress),
-          matching the circuit and the site's on-chain commitment
-      [1] DKIM public-key hash — PoseidonLarge(121,17) of the RSA modulus
-      [2] payload content hash — keccak256 of the decrypted message body,
-          echoed from the claim package (never recomputed locally)
+    Public signals (farewell-core docs/proof-structure.md, circuit v3):
+      [0] recipientHash = Poseidon(PackBytes(To: value), senderAddress)
+      [1] dkimKeyHash   = PoseidonLarge(121,17) of the DKIM RSA modulus
+      [2] deliveryCommitment = Poseidon6(PackBytes(package line))
+      [3] senderAddress (the message owner)
 
-    When ``FAREWELL_PROVER_CMD`` is set, the external prover (prove_zkemail.mjs)
-    computes the real Groth16 proof and correct publicSignals from the circuit.
-    In standalone mode, publicSignals use placeholder hashes and Groth16 points
-    are zeros — the proof will not pass on-chain verification.
+    When ``FAREWELL_PROVER_CMD`` is set, the external prover computes the real
+    proof and signals from the DKIM-signed .eml. Without it, Groth16 points
+    are zeros and [0] is a placeholder: the result will not verify on-chain.
     """
     recipient_normalized = recipient_email.lower().strip()
-
-    # Standalone mode: placeholder hash (real proofs require external prover with circuit)
-    recipient_hash = "0x" + "00" * 32
-
-    dkim_domain, dkim_selector = extract_dkim_domain_and_selector(eml_content)
-    dkim_pubkey_hash = compute_dkim_pubkey_hash(dkim_domain, dkim_selector)
-
-    public_signals = [recipient_hash, dkim_pubkey_hash, content_hash]
 
     prover_cmd = os.environ.get("FAREWELL_PROVER_CMD", "").strip()
     if prover_cmd:
         external = run_external_prover(
-            prover_cmd, eml_content, recipient_normalized, content_hash, sender_address, public_signals
+            prover_cmd, eml_content, recipient_normalized, sender_address,
+            delivery_commitment, delivery_package,
         )
         return {
             "pA": external["pA"],
             "pB": external["pB"],
             "pC": external["pC"],
-            "publicSignals": external.get("publicSignals", public_signals),
+            "publicSignals": external["publicSignals"],
         }
 
-    # Placeholder Groth16 points — will NOT satisfy any deployed verifier.
-    # The CLI surfaces a warning banner when we fall into this branch.
+    dkim_domain, dkim_selector = extract_dkim_domain_and_selector(eml_content)
+    sender_signal = "0x" + format(int(sender_address, 16), "x").zfill(64) if sender_address else ZERO_HASH_HEX
+    public_signals = [
+        ZERO_HASH_HEX,  # recipient hash: computed in-circuit by the real prover
+        compute_dkim_pubkey_hash(dkim_domain, dkim_selector),
+        delivery_commitment or ZERO_HASH_HEX,
+        sender_signal,
+    ]
+    # Placeholder Groth16 points: will NOT satisfy any deployed verifier.
     return {
         "pA": ["0x0", "0x0"],
         "pB": [["0x0", "0x0"], ["0x0", "0x0"]],
@@ -912,8 +987,8 @@ def validate_delivery_proof(proof: Dict) -> Tuple[bool, str]:
             return False, f'recipients[{i}].proof.pC must be a 2-element array'
 
         signals = p["publicSignals"]
-        if not isinstance(signals, list) or len(signals) < 3:
-            return False, f'recipients[{i}].proof.publicSignals must have at least 3 elements'
+        if not isinstance(signals, list) or len(signals) < 4:
+            return False, f'recipients[{i}].proof.publicSignals must have at least 4 elements'
 
     return True, ""
 
@@ -925,7 +1000,7 @@ def save_proof(proof: Dict, filename: str, output_dir: str = "proofs") -> str:
         json.dump(proof, f, indent=2)
     return str(filepath)
 
-# ============ AES-GCM Decryption (for claim packages) ============
+# ============ Parsing helpers ============
 
 def _parse_int(value: str) -> int:
     """Parse an integer from hex (0x-prefixed or a-f digits) or decimal string."""
@@ -936,152 +1011,131 @@ def _parse_int(value: str) -> int:
     return int(value, 16)
 
 
-def decrypt_aes_gcm_packed(encrypted_hex: str, sk_share_str: str, s_prime_str: str) -> Optional[str]:
-    """
-    Decrypt AES-128-GCM packed payload using skShare XOR s'.
+# ============ Claim Package ============
 
-    Packed format (from lib/aes.ts): 0x + IV(12 bytes) + ciphertext(with GCM tag)
-    Key derivation: sk = skShare XOR s' (128-bit), converted to 16-byte big-endian.
-
-    skShare may be decimal (from BigInt.toString()) or hex (with/without 0x prefix).
-    """
-    if not AES_AVAILABLE:
-        print_error("AES decryption requires the 'cryptography' package.")
-        print_info("Install it with: pip install cryptography")
-        return None
-
-    # Strip 0x prefix for encrypted payload (always hex)
-    encrypted = encrypted_hex[2:] if encrypted_hex.startswith('0x') else encrypted_hex
-
-    # Compute sk = skShare XOR s' (as 128-bit integers)
-    # skShare may be decimal or hex; s' is typically hex
-    sk_int = _parse_int(sk_share_str.strip()) ^ _parse_int(s_prime_str.strip())
-
-    # Convert to 16-byte key (big-endian, matching lib/aes.ts bigintToKey16)
-    key = sk_int.to_bytes(16, byteorder='big')
-
-    # Parse packed payload: first 12 bytes = IV, rest = ciphertext + GCM tag
-    data = bytes.fromhex(encrypted)
-    if len(data) < 28:  # 12 (IV) + 16 (min GCM tag)
-        print_error("Encrypted payload too short (missing IV or GCM tag)")
-        return None
-
-    iv = data[:12]
-    ciphertext_and_tag = data[12:]
-
-    try:
-        aesgcm = AESGCM(key)
-        plaintext = aesgcm.decrypt(iv, ciphertext_and_tag, None)
-        return plaintext.decode('utf-8')
-    except Exception as e:
-        print_error(f"AES-GCM decryption failed: {e}")
-        print_info("This usually means the s' value is incorrect.")
-        return None
+def _split_recipients(recipients) -> List[str]:
+    """Flatten a recipients field (list or comma-separated string) to addresses."""
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    out: List[str] = []
+    for entry in recipients or []:
+        out.extend(r.strip() for r in str(entry).split(',') if r.strip())
+    return out
 
 
 def _load_claim_package(data: Dict, filepath: str) -> Optional[Dict]:
     """
-    Handle the claim package format from Farewell UI (type: farewell-claim-package).
+    Parse a claim package (type: farewell-claim-package, version 3).
 
-    The claimer does not decrypt the message — only the recipient can do that
-    using their off-chain secret (s'). The claimer just needs the recipients,
-    content hash, and subject to send the email and generate proofs.
+    The claimer does not decrypt the message; only the recipient can, with
+    s'. It needs the recipients, the ciphertext C (encryptedPayload), the
+    on-chain share s (skShare) and the message identifier to build the
+    delivery package line, which must equal the package's deliveryPackage
+    when present. deliveryCommitment is passed to the prover, which checks
+    that the emailed line hashes to it.
     """
-    # Validate required fields
-    required = ['recipients', 'contentHash']
+    required = ['recipients', 'owner', 'messageIndex', 'skShare', 'encryptedPayload']
     for field in required:
-        if field not in data:
+        if field not in data or data[field] in (None, ""):
             print_error(f"Claim package missing '{field}' field")
             return None
 
-    recipients = data['recipients']
-    if isinstance(recipients, str):
-        recipients = [r.strip() for r in recipients.split(',') if r.strip()]
+    recipients = _split_recipients(data['recipients'])
+    if not recipients:
+        print_error("Claim package has no recipients")
+        return None
 
-    content_hash = data['contentHash']
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
+    owner = data['owner']
+    crypto_scheme = data.get('cryptoScheme', '') or ''
+    try:
+        message_index = int(data['messageIndex'])
+        sk_share = _parse_int(str(data['skShare']).strip())
+        package_line = build_delivery_package(
+            owner, message_index, sk_share, data['encryptedPayload'], crypto_scheme
+        )
+        commitment = _normalize_commitment(data.get('deliveryCommitment'))
+    except (ValueError, RuntimeError) as e:
+        print_error(f"Invalid claim package: {e}")
+        return None
 
-    owner = data.get('owner', 'someone')
+    provided = (data.get('deliveryPackage') or '').strip()
+    if provided and provided != package_line:
+        print_error("Claim package 'deliveryPackage' does not match its owner, "
+                    "messageIndex, skShare, encryptedPayload and cryptoScheme fields")
+        return None
+
     sender_name = data.get('senderName', '')
     display_owner = sender_name or owner
-    crypto_scheme = data.get('cryptoScheme', '')
     passphrase_hint = data.get('passphraseHint', '')
+    _, kdf = scheme_codes(crypto_scheme)
 
-    # Build the instruction message based on crypto scheme
-    if crypto_scheme and ';' in crypto_scheme:
-        # Passphrase mode (e.g., "AES-128-GCM;SHAKE128")
-        secret_instructions = (
-            f"  2. The passphrase that {display_owner} shared with you\n"
-        )
+    if kdf == KDF_SHAKE128:
+        secret_instructions = f"  - the passphrase that {display_owner} shared with you\n"
         if passphrase_hint:
-            secret_instructions += f"\n  Hint for your passphrase: {passphrase_hint}\n"
+            secret_instructions += f"    (hint: {passphrase_hint})\n"
     else:
-        # Raw hex mode (e.g., "AES-128-GCM" or empty)
-        secret_instructions = (
-            f"  2. The off-chain secret (s') that {display_owner} shared with you\n"
-        )
+        secret_instructions = f"  - the secret (s') that {display_owner} shared with you\n"
 
     message = (
         f"You have received a Farewell message from {display_owner}.\n"
         f"\n"
-        f"To read the message, you will need:\n"
-        f"  1. The claim package JSON file (attached or shared separately)\n"
+        f"The message is encrypted. This email carries the ciphertext and the\n"
+        f"on-chain half of its key (the Farewell-Package line below). To read it\n"
+        f"you need:\n"
+        f"  - this email (save it as a .eml file, or copy its text)\n"
         f"{secret_instructions}"
         f"\n"
-        f"Decrypt your message at: https://farewell.world/decrypt/\n"
-        f"Or use the CLI tool: https://github.com/farewell-world/farewell-decrypter"
+        f"Decrypt it with the Farewell decrypter:\n"
+        f"https://github.com/farewell-world/farewell-decrypter\n"
+        f"\n"
+        f"Please keep the last line of this email unchanged; it is used to\n"
+        f"prove on-chain that this message was delivered."
     )
 
     result = {
         "recipients": recipients,
-        "content_hash": content_hash,
         "message": message,
-        "subject": data.get('subject', 'Farewell Message Delivery'),
-        "owner": data.get('owner', ''),
-        "message_index": data.get('messageIndex', 0),
-        "claim_package_json": json.dumps(data, indent=2),
-        "claim_package_filename": Path(filepath).name,
+        "subject": data.get('subject') or 'Farewell Message Delivery',
+        "owner": owner,
+        "message_index": message_index,
+        "encrypted_payload": data['encryptedPayload'],
+        "delivery_package": package_line,
+        "delivery_commitment": commitment,
         "crypto_scheme": crypto_scheme,
         "passphrase_hint": passphrase_hint,
         "sender_name": sender_name,
     }
 
     print_success(f"Loaded claim package from: {filepath}")
-    print_info(f"  Recipients: {len(result['recipients'])}")
-    print_info(f"  Content hash: {result['content_hash'][:20]}...")
+    print_info(f"  Recipients: {len(recipients)}")
+    print_info(f"  Owner: {owner}  message #{message_index}")
+    if commitment:
+        print_info(f"  Delivery commitment: {commitment[:20]}...")
+    else:
+        print_warning("Claim package has no deliveryCommitment; the prover will "
+                      "compute it from the package line (check it against the chain).")
     if crypto_scheme:
         print_info(f"  Crypto scheme: {crypto_scheme}")
-    if passphrase_hint:
-        print_info(f"  Passphrase hint: {passphrase_hint}")
 
     return result
 
 
-# ============ Main Flow ============
-
 def load_message_from_file(filepath: str) -> Optional[Dict]:
     """
-    Load message data from a JSON file exported from Farewell UI.
+    Load a claim package JSON exported from the Farewell UI (Claim tab):
 
-    Supports two formats:
-
-    1. Claim package (from Claim tab - requires s' to decrypt):
     {
         "type": "farewell-claim-package",
-        "recipients": ["email@example.com"],
+        "version": 3,
+        "owner": "0x...",
+        "messageIndex": 0,
+        "recipients": ["alice@example.com"],
         "skShare": "0x...",
         "encryptedPayload": "0x...",
-        "contentHash": "0x...",
+        "deliveryPackage": "Farewell-Package: v1:...",
+        "deliveryCommitment": "0x...",
+        "cryptoScheme": "AES-128-GCM",
         "subject": "..."
-    }
-
-    2. Direct format (pre-decrypted):
-    {
-        "recipients": ["email1@example.com"],
-        "contentHash": "0x1234...",
-        "message": "The farewell message content...",
-        "subject": "Optional custom subject"
     }
     """
     try:
@@ -1094,86 +1148,27 @@ def load_message_from_file(filepath: str) -> Optional[Dict]:
         print_error(f"Invalid JSON file: {e}")
         return None
 
-    # Detect claim package format (exported from Farewell UI Claim tab)
-    if data.get('type') == 'farewell-claim-package':
-        return _load_claim_package(data, filepath)
-
-    # Validate required fields (legacy/direct format)
-    if 'recipients' not in data:
-        print_error("Missing 'recipients' field in JSON")
+    if not isinstance(data, dict) or data.get('type') != 'farewell-claim-package':
+        print_error("Not a Farewell claim package (expected type 'farewell-claim-package'). "
+                    "Download it from the Claim tab after claiming the message.")
         return None
-    if 'contentHash' not in data and 'content_hash' not in data:
-        print_error("Missing 'contentHash' field in JSON")
-        return None
-    if 'message' not in data:
-        print_error("Missing 'message' field in JSON")
-        return None
-
-    # Normalize field names (support both camelCase and snake_case)
-    recipients = data['recipients']
-    if isinstance(recipients, str):
-        recipients = [r.strip() for r in recipients.split(',') if r.strip()]
-
-    content_hash = data.get('contentHash') or data.get('content_hash', '')
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
-
-    result = {
-        "recipients": recipients,
-        "content_hash": content_hash,
-        "message": data['message'],
-        "subject": data.get('subject', 'Farewell Message Delivery')
-    }
-
-    print_success(f"Loaded message data from: {filepath}")
-    print_info(f"  Recipients: {len(result['recipients'])}")
-    print_info(f"  Content hash: {result['content_hash'][:20]}...")
-
-    return result
+    return _load_claim_package(data, filepath)
 
 
-def get_message_info() -> Dict:
-    """Get Farewell message information from user (interactive mode)."""
-    print_section("Message Information")
-
-    print_info("Enter the information from the decrypted Farewell message:")
-    print()
-
-    recipients = prompt("Recipient email(s) (comma-separated for multiple)").split(',')
-    recipients = [r.strip() for r in recipients if r.strip()]
-
-    content_hash = prompt("Payload Content Hash (from contract, starts with 0x)")
-    if not content_hash.startswith('0x'):
-        content_hash = '0x' + content_hash
-
-    message_content = []
-    print_info("Enter the message content (end with an empty line):")
-    while True:
-        line = input()
-        if not line:
-            break
-        message_content.append(line)
-
-    return {
-        "recipients": recipients,
-        "content_hash": content_hash,
-        "message": "\n".join(message_content),
-        "subject": "Farewell Message Delivery"
-    }
+# ============ Main Flow ============
 
 def main_flow(message_file: Optional[str] = None):
-    """Main application flow."""
+    """Send the delivery email to every recipient."""
     clear_screen()
     print_banner()
 
-    # Load message from file if provided
-    msg_info = None
-    if message_file:
-        print_section("Loading Message Data")
-        msg_info = load_message_from_file(message_file)
-        if msg_info is None:
-            return
-        print()
+    if not message_file:
+        message_file = prompt("Path to the claim package JSON (from the Claim tab)")
+    print_section("Loading Claim Package")
+    msg_info = load_message_from_file(message_file)
+    if msg_info is None:
+        return
+    print()
 
     print(f"""
 {Fore.WHITE}Welcome to the Farewell Claimer Helper!{Style.RESET_ALL}
@@ -1181,7 +1176,7 @@ def main_flow(message_file: Optional[str] = None):
 This tool will help you:
   {Fore.GREEN}1.{Style.RESET_ALL} Configure your email sending
   {Fore.GREEN}2.{Style.RESET_ALL} Send the Farewell message to recipients
-  {Fore.GREEN}3.{Style.RESET_ALL} Generate zk-email proofs for the blockchain
+  {Fore.GREEN}3.{Style.RESET_ALL} Prove delivery (run again with --prove on the DKIM-signed copies)
 
 {Fore.YELLOW}Press Enter to continue...{Style.RESET_ALL}
 """)
@@ -1203,53 +1198,37 @@ This tool will help you:
             print_error("Could not connect to SMTP server. Please check your settings.")
             return
 
-    # Step 2: Get Message Information (if not loaded from file)
-    if msg_info is None:
-        msg_info = get_message_info()
-
-    if not msg_info['recipients']:
-        print_error("No recipients specified!")
-        return
-
     # Summary
     print_section("Summary")
     print(f"  {Fore.WHITE}From:{Style.RESET_ALL} {smtp_config.email}")
     print(f"  {Fore.WHITE}Recipients:{Style.RESET_ALL} {', '.join(msg_info['recipients'])}")
-    print(f"  {Fore.WHITE}Content Hash:{Style.RESET_ALL} {msg_info['content_hash']}")
-    print(f"  {Fore.WHITE}Message Preview:{Style.RESET_ALL}")
-    for line in msg_info['message'].split('\n')[:3]:
-        print(f"    {Fore.CYAN}{line[:60]}{'...' if len(line) > 60 else ''}{Style.RESET_ALL}")
+    print(f"  {Fore.WHITE}Package:{Style.RESET_ALL} {msg_info['delivery_package'][:60]}...")
     print()
 
     if not confirm("Proceed with sending?"):
         print_info("Aborted by user.")
         return
 
-    # Step 3: Send emails and generate proofs
-    print_section("Sending Emails & Generating Proofs")
+    # Step 2: Send emails
+    print_section("Sending Emails")
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     proofs_dir = f"farewell_proofs_{timestamp}"
 
     results = []
-    recipient_proofs = []
     for i, recipient in enumerate(msg_info['recipients'], 1):
         print(f"\n{Fore.CYAN}[{i}/{len(msg_info['recipients'])}]{Style.RESET_ALL} Processing: {recipient}")
 
-        # Create email
-        subject = msg_info.get('subject', 'Farewell Message Delivery')
         email_msg = create_farewell_email(
             sender_email=smtp_config.email,
             sender_name=smtp_config.display_name or smtp_config.email,
             recipient_email=recipient,
-            subject=subject,
+            subject=msg_info['subject'],
             message_body=msg_info['message'],
-            content_hash=msg_info['content_hash'],
-            attachment_json=msg_info.get('claim_package_json'),
-            attachment_filename=msg_info.get('claim_package_filename'),
+            ciphertext_hex=msg_info['encrypted_payload'],
+            package_line=msg_info['delivery_package'],
         )
 
-        # Send email
         print_info(f"Sending email to {recipient}...")
         success, raw_msg = send_email(smtp_config, email_msg, recipient)
 
@@ -1260,147 +1239,169 @@ This tool will help you:
 
         print_success("Email sent!")
 
-        # Save .eml file
-        eml_filename = f"recipient_{i}_{recipient.replace('@', '_at_')}.eml"
+        # The copy we built has no DKIM-Signature (the provider adds it on the
+        # way out); keep it as a record of what was sent.
+        eml_filename = f"sent_{i}_{recipient.replace('@', '_at_')}.eml"
         eml_path = save_eml(raw_msg, eml_filename, proofs_dir)
-        print_success(f"Saved .eml: {eml_path}")
+        print_success(f"Saved sent copy: {eml_path}")
+        results.append({"recipient": recipient, "success": True, "eml_path": eml_path})
 
-        # Generate per-recipient proof
-        print_info("Generating proof...")
-        dkim_domain, dkim_selector = extract_dkim_domain_and_selector(raw_msg)
-        if dkim_domain:
-            print_info(f"DKIM: domain={dkim_domain} selector={dkim_selector or '?'}")
-        else:
-            print_error("DKIM-Signature header missing — publicSignals[1] will be zero.")
-        try:
-            proof = generate_proof_data(raw_msg, recipient, msg_info['content_hash'], msg_info.get('owner', ''))
-        except RuntimeError as e:
-            print_error(f"Proof generation failed: {e}")
-            results.append({"recipient": recipient, "success": False, "error": str(e)})
-            continue
-
-        prover_cmd = os.environ.get("FAREWELL_PROVER_CMD", "").strip()
-        if not prover_cmd:
-            # Placeholder Groth16 points — flagged loudly so the user knows.
-            print_warning(
-                "Groth16 proof is a placeholder (pA/pB/pC = 0). "
-                "Set FAREWELL_PROVER_CMD to a real prover (e.g. a snarkjs "
-                "wrapper) to produce a proof that the on-chain verifier will "
-                "accept. See docs/proof-structure.md for the expected "
-                "circuit signals."
-            )
-
-        recipient_proofs.append({
-            "recipientIndex": i - 1,
-            "proof": proof,
-            "email": recipient,
-        })
-
-        results.append({
-            "recipient": recipient,
-            "success": True,
-            "eml_path": eml_path,
-        })
-
-        # Small delay between emails
         if i < len(msg_info['recipients']):
             time.sleep(1)
 
-    # Save combined delivery proof JSON (matches Farewell UI DeliveryProofJson)
-    delivery_proof_path = None
-    if recipient_proofs:
-        delivery_proof = build_delivery_proof(
-            owner=msg_info.get('owner', ''),
-            message_index=msg_info.get('message_index', 0),
-            recipient_proofs=recipient_proofs,
-        )
-        delivery_proof_path = save_proof(delivery_proof, "delivery-proof.json", proofs_dir)
-        print()
-        print_success(f"Saved delivery proof: {delivery_proof_path}")
-
-    # Final Summary
     print_section("Results")
-
     successful = [r for r in results if r['success']]
     failed = [r for r in results if not r['success']]
-
     if successful:
         print_success(f"{len(successful)} email(s) sent successfully!")
-        print()
-        print(f"{Fore.WHITE}Generated files in: {Fore.CYAN}{proofs_dir}/{Style.RESET_ALL}")
-        print()
         for r in successful:
             print(f"  {Fore.GREEN}✓{Style.RESET_ALL} {r['recipient']}")
-            print(f"    .eml:   {r['eml_path']}")
-        if delivery_proof_path:
-            print()
-            print(f"  {Fore.WHITE}Delivery proof:{Style.RESET_ALL} {delivery_proof_path}")
-
     if failed:
-        print()
         print_error(f"{len(failed)} email(s) failed:")
         for r in failed:
             print(f"  {Fore.RED}✗{Style.RESET_ALL} {r['recipient']}: {r.get('error', 'Unknown error')}")
 
-    # Instructions
     print_section("Next Steps")
     print(f"""
-{Fore.WHITE}To claim your reward on Farewell:{Style.RESET_ALL}
+{Fore.WHITE}To prove delivery and claim the reward:{Style.RESET_ALL}
 
-  1. Go to the Farewell claim page
-  2. For each recipient, upload the corresponding .eml file
-  3. Click "Prove Delivery" for each recipient
-  4. Once all recipients are proven, click "Claim Reward"
-
-{Fore.YELLOW}Note:{Style.RESET_ALL} The proof files (.json) can also be used to manually
-submit proofs if the UI upload doesn't work.
-
-{Fore.GREEN}Thank you for using Farewell!{Style.RESET_ALL}
+  1. Get the DKIM-signed copy of each email as a .eml file. The provider
+     adds the DKIM signature when it sends, so the copy saved here cannot be
+     used. Use "Show original" / "Download message" on the received email
+     (or on the provider's Sent copy, if it carries a DKIM-Signature header).
+  2. Generate the proofs (set FAREWELL_PROVER_CMD, see README):
+       python farewell_claimer.py {message_file} --prove signed_1.eml ...
+  3. Upload delivery-proof.json in the Claim tab and submit the proofs.
+  4. Once every recipient is proven, claim the reward.
 """)
 
-def parse_args():
+
+def prove_flow(message_file: str, eml_files: List[str], output_dir: Optional[str] = None) -> Optional[str]:
+    """Generate delivery proofs from DKIM-signed .eml files.
+
+    Each .eml is matched to its recipient by its To: header; the recipient
+    index is the position in the claim package's recipients list, which must
+    follow the on-chain recipientEmailHashes order. Returns the path of the
+    written delivery-proof.json, or None on failure.
+    """
+    print_section("Loading Claim Package")
+    msg_info = load_message_from_file(message_file)
+    if msg_info is None:
+        return None
+
+    recipients = [r.strip().lower() for r in msg_info['recipients']]
+    prover_cmd = os.environ.get("FAREWELL_PROVER_CMD", "").strip()
+    if not prover_cmd:
+        print_warning(
+            "FAREWELL_PROVER_CMD is not set: the proof will be a placeholder "
+            "(pA/pB/pC = 0) that the on-chain verifier rejects. See README."
+        )
+
+    out_dir = output_dir or f"farewell_proofs_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    recipient_proofs: List[Dict] = []
+    ok = True
+    for path in eml_files:
+        print_section(f"Proving {path}")
+        try:
+            eml_content = Path(path).read_text(encoding='utf-8', errors='replace')
+        except OSError as e:
+            print_error(f"Cannot read {path}: {e}")
+            ok = False
+            continue
+
+        to_addr = get_to_address(eml_content)
+        if to_addr is None:
+            print_error("The To: header must contain exactly one address.")
+            ok = False
+            continue
+        if to_addr not in recipients:
+            print_error(f"To: {to_addr} is not a recipient of this message.")
+            ok = False
+            continue
+        recipient_index = recipients.index(to_addr)
+
+        dkim_domain, dkim_selector = extract_dkim_domain_and_selector(eml_content)
+        if not dkim_domain:
+            print_error("No DKIM-Signature header: use the DKIM-signed copy of the email.")
+            ok = False
+            continue
+        print_info(f"DKIM: domain={dkim_domain} selector={dkim_selector or '?'}")
+
+        found = find_delivery_package(eml_content)
+        if found != msg_info['delivery_package']:
+            print_error("The email body does not contain this message's delivery package line.")
+            ok = False
+            continue
+
+        try:
+            proof = generate_proof_data(
+                eml_content, to_addr, msg_info['owner'],
+                msg_info['delivery_commitment'], msg_info['delivery_package'],
+            )
+        except RuntimeError as e:
+            print_error(f"Proof generation failed: {e}")
+            ok = False
+            continue
+
+        save_proof(proof, f"proof_{recipient_index}_{to_addr.replace('@', '_at_')}.json", out_dir)
+        recipient_proofs.append({"recipientIndex": recipient_index, "email": to_addr, "proof": proof})
+        print_success(f"Proof generated for recipient #{recipient_index} ({to_addr})")
+
+    if not recipient_proofs:
+        print_error("No proofs generated.")
+        return None
+
+    recipient_proofs.sort(key=lambda r: r["recipientIndex"])
+    delivery_proof = build_delivery_proof(msg_info['owner'], msg_info['message_index'], recipient_proofs)
+    path = save_proof(delivery_proof, "delivery-proof.json", out_dir)
+    print()
+    print_success(f"Saved delivery proof: {path}")
+    proven = {r["recipientIndex"] for r in recipient_proofs}
+    missing = [r for i, r in enumerate(recipients) if i not in proven]
+    if missing:
+        print_warning(f"Not yet proven: {', '.join(missing)}. claimReward needs every recipient.")
+    if not ok:
+        print_warning("Some .eml files were skipped; see the errors above.")
+    return path
+
+
+def parse_args(argv: Optional[List[str]] = None):
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description='Farewell Claimer - Send emails and generate zk-email proofs',
+        description='Farewell Claimer - Send delivery emails and generate zk-email proofs',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s                       Interactive mode
-  %(prog)s message.json          Load message data from JSON file
-  %(prog)s -f message.json       Same as above (explicit flag)
+  %(prog)s claim.json                          Send the delivery emails
+  %(prog)s claim.json --prove a.eml b.eml      Prove delivery from DKIM-signed copies
 
-Supports two JSON formats:
-
-  Claim package (from Farewell UI Claim tab, requires s' to decrypt):
-  {
-    "type": "farewell-claim-package",
-    "recipients": ["alice@example.com"],
-    "skShare": "0x...",
-    "encryptedPayload": "0x...",
-    "contentHash": "0x..."
-  }
-
-  Direct format (pre-decrypted message):
-  {
-    "recipients": ["alice@example.com"],
-    "contentHash": "0x1234...",
-    "message": "Your farewell message content..."
-  }
-
-Export the claim package JSON from the Farewell UI after claiming a message.
+Input: the claim package JSON downloaded from the Farewell UI Claim tab
+(type "farewell-claim-package"), carrying owner, messageIndex, recipients,
+skShare, encryptedPayload, cryptoScheme, deliveryPackage and
+deliveryCommitment.
 """
     )
     parser.add_argument(
         'file',
         nargs='?',
-        help='JSON file with message data (exported from Farewell UI)'
+        help='Claim package JSON (exported from Farewell UI)'
     )
     parser.add_argument(
         '-f', '--file',
         dest='file_flag',
-        help='JSON file with message data (alternative to positional argument)'
+        help='Claim package JSON (alternative to positional argument)'
     )
-    return parser.parse_args()
+    parser.add_argument(
+        '--prove',
+        nargs='+',
+        metavar='EML',
+        help='Generate delivery proofs from these DKIM-signed .eml files instead of sending'
+    )
+    parser.add_argument(
+        '-o', '--output-dir',
+        help='Directory for proof files (default: farewell_proofs_<timestamp>)'
+    )
+    return parser.parse_args(argv)
 
 
 def main():
@@ -1411,7 +1412,14 @@ def main():
     message_file = args.file or args.file_flag
 
     try:
-        main_flow(message_file)
+        if args.prove:
+            if not message_file:
+                print_error("--prove needs the claim package JSON as well.")
+                sys.exit(1)
+            if prove_flow(message_file, args.prove, args.output_dir) is None:
+                sys.exit(1)
+        else:
+            main_flow(message_file)
     except KeyboardInterrupt:
         print(f"\n\n{Fore.YELLOW}Interrupted by user.{Style.RESET_ALL}")
         sys.exit(0)

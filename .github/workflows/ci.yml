@@ -21,3 +21,17 @@ jobs:
         continue-on-error: true
       - name: compileall
         run: python -m compileall -q .
+  prover:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools
+    steps:
+      - uses: "actions/checkout@v4"
+      - uses: "actions/setup-node@v4"
+        with:
+          node-version: 22
+      - name: install
+        run: npm install
+      - name: tests
+        run: npm test

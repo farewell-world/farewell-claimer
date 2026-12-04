@@ -9,11 +9,11 @@ A command-line tool for Farewell message claimers to send emails to recipients a
 ## Overview
 
 When someone passes away and their Farewell messages are released, claimers need to:
-1. Send the decrypted message content to the intended recipients
-2. Prove that they sent the emails using zk-email proofs
+1. Email each recipient the encrypted message and its **delivery package**, the line `Farewell-Package: v1:<sender>:<index>:<s>:<keccak256(C)>:<enc>:<kdf>` that carries the on-chain key share `s`
+2. Prove with zk-email that a DKIM-signed email to each committed recipient carried that package
 3. Submit the proofs to the smart contract to claim any attached rewards
 
-This tool automates steps 1 and 2, making it easy to deliver farewell messages and generate the necessary proofs.
+This tool automates steps 1 and 2. The claimer never decrypts the message: only the recipient holds `s'`.
 
 **Full Guide**: See [docs/claimer-guide.md](docs/claimer-guide.md) for step-by-step instructions.
 
@@ -23,9 +23,8 @@ This tool automates steps 1 and 2, making it easy to deliver farewell messages a
 - **Gmail OAuth 2.0** - No password needed! Just authorize via browser (recommended)
 - **Multiple email providers** - Gmail, Outlook, Yahoo, iCloud, Zoho, or custom SMTP
 - **Batch sending** - Send to multiple recipients in one session
-- **Automatic .eml export** - Saves sent emails for proof generation
-- **Claim package decryption** - Decrypts AES-128-GCM encrypted messages from the Farewell UI
-- **Proof generation** - Creates zk-email proof structures for the blockchain
+- **Delivery package check** - Rebuilds the package line from the claim package and refuses mismatches
+- **Proof generation** - `--prove` turns DKIM-signed `.eml` files into a `delivery-proof.json` for `proveDelivery` (circuit v3, via `tools/prove_zkemail.mjs`)
 - **Connection testing** - Validates SMTP credentials before sending
 
 ## Installation
@@ -33,7 +32,7 @@ This tool automates steps 1 and 2, making it easy to deliver farewell messages a
 ### Requirements
 
 - Python 3.8+
-- `cryptography` package (for decrypting claim packages)
+- Node.js 22+ for the prover (`tools/`)
 
 ### Quick Start (Recommended)
 
@@ -66,64 +65,62 @@ Modern Linux distributions (Ubuntu 23.04+, Debian 12+, Fedora 38+) use PEP 668 t
 
 ## Usage
 
-### From Farewell UI Export (Recommended)
+### 1. Send the delivery emails
 
-1. Claim a message on the [Farewell UI](https://farewell.world)
-2. Download the claim package JSON
-3. Run the tool with the exported file:
+1. Claim a message on the [Farewell UI](https://farewell.world) and download the claim package JSON
+2. Run the tool with it:
 
 ```bash
 python farewell_claimer.py claim-package.json
 ```
 
-4. When prompted, enter the off-chain secret (`s'`) that the message recipient should have received from the sender
-5. The tool decrypts the message and guides you through sending it
+3. Choose an email provider; the tool sends one plain-text email per recipient. Each email contains a short explanation, the ciphertext (`Farewell-Ciphertext:` block) and, as its last line, the delivery package. The `To:` header is the bare recipient address.
 
-### Interactive Mode
+### 2. Prove delivery
 
-If you don't have an export file, run without arguments:
+The provider adds the DKIM signature when it sends, so the copy saved by the tool cannot be proven. Download the DKIM-signed copy of each email as `.eml` ("Show original" / "Download message" on the received email, or on the provider's Sent copy if it carries a `DKIM-Signature` header), then:
 
 ```bash
-python farewell_claimer.py
+export FAREWELL_PROVER_CMD="node tools/prove_zkemail.mjs"
+python farewell_claimer.py claim-package.json --prove signed_1.eml signed_2.eml
 ```
 
-The tool will guide you through:
+Each `.eml` is matched to its recipient by its `To:` header. The tool checks that the body carries this message's package line, runs the prover, and writes `delivery-proof.json`. Without `FAREWELL_PROVER_CMD`, the proof is a placeholder that the contract rejects.
 
-1. **SMTP Configuration** - Select your email provider and enter credentials
-2. **Message Information** - Enter recipient emails, content hash, and message
-3. **Send & Prove** - Emails are sent and proofs are generated automatically
+Prover setup:
 
-### JSON File Formats
+```bash
+cd tools && npm install
+# Circuit artifacts built from the v3 circuit (farewell-core circuits/build.sh + setup.sh):
+#   tools/artifacts/farewell_delivery.wasm
+#   tools/artifacts/farewell_delivery_final.zkey
+# Install rapidsnark (or set FAREWELL_USE_SNARKJS=1 and have ~20 GB RAM)
+npm test   # set FAREWELL_CIRCUIT_WASM=<v3 wasm> to also run the witness test
+```
 
-The tool supports two input formats:
+### Claim package format
 
-**Claim package** (from Farewell UI — contains encrypted message, requires `s'` to decrypt):
+The claim package (version 3) is exported by the Farewell UI after claiming:
 
 ```json
 {
   "type": "farewell-claim-package",
+  "version": 3,
+  "owner": "0x...",
+  "messageIndex": 0,
   "recipients": ["alice@example.com"],
   "skShare": "0x...",
   "encryptedPayload": "0x...",
-  "contentHash": "0x1234...",
+  "contentHash": "0x...",
+  "deliveryPackage": "Farewell-Package: v1:...",
+  "deliveryCommitment": "0x...",
+  "cryptoScheme": "AES-128-GCM",
   "subject": "Farewell Message Delivery",
-  "owner": "0x...",
   "senderName": "Alice"
 }
 ```
 
-`senderName` is optional — the display name of the farewell sender. When present, the claimer uses it instead of the raw owner address in instruction messages.
-
-**Direct format** (pre-decrypted message, for manual use):
-
-```json
-{
-  "recipients": ["alice@example.com", "bob@example.com"],
-  "contentHash": "0x1234567890abcdef...",
-  "message": "Your farewell message content...",
-  "subject": "Optional custom subject"
-}
-```
+`skShare` may be hex or decimal. The tool rebuilds the package line from `owner`, `messageIndex`, `skShare`, `encryptedPayload` and `cryptoScheme` (`""`/`"AES-128-GCM"` gives `01:00`, `"AES-128-GCM;SHAKE128"` gives `01:01`) and stops if `deliveryPackage` differs. `deliveryCommitment` (the on-chain `Poseidon6` commitment) is checked by the prover. `senderName` is optional and only used in the email text. See [docs/proof-structure.md](docs/proof-structure.md).
 
 ### Email Provider Setup
 
@@ -167,24 +164,17 @@ The easiest and most secure option - no password required!
 
 ### Output Files
 
-After running, the tool creates a timestamped directory with:
-
 ```
 farewell_proofs_YYYYMMDD_HHMMSS/
-├── recipient_1_user_at_example_com.eml    # Email for proof generation
-├── proof_1_user_at_example_com.json       # Proof data for blockchain
-├── recipient_2_another_at_example_com.eml
-└── proof_2_another_at_example_com.json
+├── sent_1_user_at_example_com.eml     # Copy of what was sent (no DKIM signature)
+├── proof_0_user_at_example_com.json   # Per-recipient proof (--prove)
+└── delivery-proof.json                # DeliveryProofJson for the Farewell UI (--prove)
 ```
 
 ### Claiming Rewards
 
-1. Go to the [Farewell claim page](https://farewell.world)
-2. Navigate to the message you claimed
-3. For each recipient:
-   - Upload the corresponding `.eml` file
-   - Click "Prove Delivery"
-4. Once all recipients are proven, click "Claim Reward"
+1. In the [Farewell UI](https://farewell.world) Claim tab, upload `delivery-proof.json` and submit the proofs (`proveDelivery` on the Farewell core contract, Sepolia `0x183e12Ed817b033a0a6Da4be88e41d09abd4192e`)
+2. Once every recipient is proven, claim the reward
 
 ## Development
 
@@ -221,9 +211,14 @@ pytest tests/test_email.py -v
 farewell-claimer/
 ├── farewell_claimer.py      # Main CLI application (single file)
 ├── docs/
-│   └── claimer-guide.md     # Step-by-step user guide
+│   ├── claimer-guide.md     # Step-by-step user guide
+│   └── proof-structure.md   # Delivery package, circuit and proof format
+├── tools/
+│   ├── prove_zkemail.mjs    # Groth16 prover (FAREWELL_PROVER_CMD)
+│   └── test/                # Prover tests (node --test)
 ├── tests/
 │   ├── conftest.py          # Test fixtures
+│   ├── vectors.py           # Delivery package vectors shared with farewell-core
 │   ├── test_smtp.py         # SMTP configuration tests
 │   ├── test_email.py        # Email creation/sending tests
 │   ├── test_proof.py        # Proof generation tests
@@ -238,39 +233,25 @@ farewell-claimer/
 
 - **OAuth Credentials**: Never commit `credentials.json` or `token.json` - they are in `.gitignore`
 - **App Passwords**: If using SMTP, use app-specific passwords instead of your main account password
-- **Proof Files**: The generated `.eml` and `.json` files contain sensitive information. Keep them secure.
+- **Email and Proof Files**: The `.eml` files contain the ciphertext and the key share `s`; with `s'` they decrypt the message. Keep them secure.
 
 ## How It Works
 
-### Claim Package Decryption
-
-When loading a claim package from the Farewell UI, the tool:
-
-1. Detects the `"type": "farewell-claim-package"` format
-2. Prompts for `s'` (the off-chain secret the recipient should have)
-3. Reconstructs the AES key: `sk = skShare XOR s'`
-4. Decrypts the AES-128-GCM encrypted payload to recover the original message
-
-This is the [key sharing scheme](https://github.com/farewell-world/farewell-core#key-sharing-scheme) used by Farewell — the message can only be decrypted by combining the on-chain key share with the off-chain secret.
-
 ### Email Sending
 
-1. Connects to your SMTP server with TLS encryption
-2. Creates a properly formatted email with the `Farewell-Hash` embedded in the body
-3. Sends the email and captures the raw message for proof generation
+1. Connects to your SMTP server with TLS (or the Gmail API)
+2. Builds a single-part `text/plain` email: explanation, ciphertext, then the package line as the last line. ASCII bodies are sent as 7bit; non-ASCII prose uses quoted-printable, never base64
+3. Sends it with the bare, lowercase recipient address as the only `To:` value
 
 ### Proof Generation
 
-1. Extracts email metadata and content
-2. Computes the recipient email hash (matching the smart contract's commitment)
-3. Creates a proof structure compatible with the Farewell Groth16 verifier
+The v3 delivery circuit proves that a DKIM-signed email from a trusted provider key
+- has the committed recipient as its exact `To:` value (salted Poseidon hash, public signal 0),
+- was signed by a key whose hash is in the on-chain registry (signal 1),
+- carries in its body the package line whose Poseidon commitment the sender stored (signal 2), and
+- belongs to this sender (signal 3).
 
-### ZK-Email Integration
-
-The generated proofs are designed to work with zk-email circuits that verify:
-- The email was signed with a valid DKIM signature
-- The recipient (TO field) matches the committed hash
-- The email body contains the correct `Farewell-Hash`
+Because the package contains `s`, a valid proof shows that `s` was delivered.
 
 ## Troubleshooting
 

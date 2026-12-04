@@ -4,11 +4,8 @@ colorama>=0.4.6
 google-auth-oauthlib>=1.0.0
 google-api-python-client>=2.100.0
 
-# AES-GCM decryption for claim packages (optional, needed for encrypted payloads)
-cryptography>=41.0.0
-
-# Ethereum keccak256 for recipient email hash — MUST match the on-chain
-# commitment produced by the Farewell site (ethers.keccak256 semantics).
+# Ethereum keccak256 for the ciphertext digest in the delivery package
+# (ethers.keccak256 semantics; NOT hashlib.sha3_256).
 # The pycryptodome extra supplies a Keccak backend; without it eth_utils.keccak
 # raises ImportError at call time.
 eth-utils>=2.0.0
