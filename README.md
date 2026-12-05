@@ -173,7 +173,7 @@ farewell_proofs_YYYYMMDD_HHMMSS/
 
 ### Claiming Rewards
 
-1. In the [Farewell UI](https://farewell.world) Claim tab, upload `delivery-proof.json` and submit the proofs (`proveDelivery` on the Farewell core contract, Sepolia `0x183e12Ed817b033a0a6Da4be88e41d09abd4192e`)
+1. In the [Farewell UI](https://farewell.world) Claim tab, upload `delivery-proof.json` and submit the proofs (`proveDelivery` on the Farewell core contract, Sepolia `0x2e54f11aA462750bF0fAAe78eeB986b838B44ffF`)
 2. Once every recipient is proven, claim the reward
 
 ## Development

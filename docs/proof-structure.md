@@ -199,8 +199,8 @@ It computes the witness with the wasm calculator and proves with **rapidsnark** 
 
 | Contract | Address |
 |----------|---------|
-| Farewell (core) | `0x183e12Ed817b033a0a6Da4be88e41d09abd4192e` |
-| FarewellExtension (reached through the core's fallback) | `0x6D882348957C7448039c9b52979583bA5B003342` |
+| Farewell (core) | `0x2e54f11aA462750bF0fAAe78eeB986b838B44ffF` |
+| FarewellExtension (reached through the core's fallback) | `0xb15e23a2cd219ADA8ca1DEF5564e56DCBc1F237E` |
 | FarewellGroth16Verifier | `0xDE5B03ed2b070422fB8F551bB9552401128eb1D3` |
 
 `proveDelivery` and `claimReward` are extension functions; call them on the core address.

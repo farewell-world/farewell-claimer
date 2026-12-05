@@ -244,7 +244,7 @@ When using SMTP (not OAuth), users should generate app-specific passwords rather
 2. **Claimer**: `python farewell_claimer.py claim.json` sends the emails
 3. **Claimer**: Download the DKIM-signed copies, run `--prove` with `FAREWELL_PROVER_CMD` set
 4. **Recipient**: Decrypts with farewell-decrypter (the email plus `s'` or the passphrase)
-5. **Farewell UI**: Upload `delivery-proof.json`, submit proofs (`proveDelivery` on the core address, Sepolia `0x183e12Ed817b033a0a6Da4be88e41d09abd4192e`)
+5. **Farewell UI**: Upload `delivery-proof.json`, submit proofs (`proveDelivery` on the core address, Sepolia `0x2e54f11aA462750bF0fAAe78eeB986b838B44ffF`)
 6. **Farewell UI**: Once all are proven, claim the reward
 
 ## Related Projects
